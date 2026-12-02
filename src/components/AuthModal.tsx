@@ -3,10 +3,24 @@
 import React, { useEffect, useState } from 'react';
 import { X, User, Mail, Lock, Target, Gift, ArrowRight, CheckCircle2, Calendar, Scale, Ruler, Utensils } from 'lucide-react';
 
+export interface RegisteredProfileData {
+  sex?: 'Masculino' | 'Feminino' | 'Outro';
+  birthDate?: string;
+  heightCm?: number;
+  dietType?: string;
+  weeklyFrequency?: string;
+  goals?: string[];
+}
+
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onLoginSuccess: (userName: string, bonusFitcoins?: number, weightKg?: number) => void;
+  onLoginSuccess: (
+    userName: string,
+    bonusFitcoins?: number,
+    weightKg?: number,
+    profileData?: RegisteredProfileData
+  ) => void;
   blocking?: boolean;
   notice?: string;
 }
@@ -30,6 +44,7 @@ export default function AuthModal({
   const [birthDate, setBirthDate] = useState('');
   const [height, setHeight] = useState('');
   const [weight, setWeight] = useState('');
+  const [sex, setSex] = useState<'Masculino' | 'Feminino' | 'Outro'>('Masculino');
 
   // Etapa 3: Dieta e Rotina
   const [dietType, setDietType] = useState<string>('Flexível');
@@ -78,10 +93,19 @@ export default function AuthModal({
 
   const handleCompleteRegister = () => {
     const parsedWeight = parseFloat(weight.replace(',', '.'));
+    const parsedHeight = parseFloat(height.replace(',', '.'));
     onLoginSuccess(
       name || 'Novo Atleta',
       50,
-      !Number.isNaN(parsedWeight) && parsedWeight > 0 ? parsedWeight : undefined
+      !Number.isNaN(parsedWeight) && parsedWeight > 0 ? parsedWeight : undefined,
+      {
+        sex,
+        birthDate: birthDate || undefined,
+        heightCm: !Number.isNaN(parsedHeight) && parsedHeight > 0 ? parsedHeight : undefined,
+        dietType,
+        weeklyFrequency,
+        goals: selectedGoals,
+      }
     );
     onClose();
     setStep(1);
@@ -278,6 +302,25 @@ export default function AuthModal({
                   <h3 className="text-lg font-bold text-white">Dados Corporais</h3>
                   <p className="text-xs text-slate-300 mt-1">Passo 2 de 5: Para calcularmos suas métricas</p>
                 </div>
+                <div>
+        <label className="block text-xs font-medium text-slate-200 mb-1">Sexo</label>
+        <div className="grid grid-cols-3 gap-2">
+          {(['Masculino', 'Feminino', 'Outro'] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              onClick={() => setSex(option)}
+              className={`py-2.5 px-2 rounded-xl border text-xs font-bold transition ${
+                sex === option
+                  ? 'border-amber-500 bg-emerald-600/15 text-emerald-400'
+                  : 'border-slate-800 bg-[#080d1a] text-slate-00 hover:border-slate-600'
+              }`}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      </div>
 
                 <div>
                   <label className="block text-xs font-medium text-slate-200 mb-1">Data de Nascimento</label>
@@ -330,7 +373,7 @@ export default function AuthModal({
                   <button
                     type="button"
                     onClick={() => setStep(1)}
-                    className="w-1/3 bg-white hover:bg-slate-200 text-slate-200 text-xs font-bold py-3 rounded-xl transition"
+                    className="w-1/3 bg-white hover:bg-slate-200 text-slate-900 text-xs font-bold py-3 rounded-xl transition"
                   >
                     Voltar
                   </button>
@@ -394,7 +437,7 @@ export default function AuthModal({
                   <button
                     type="button"
                     onClick={() => setStep(2)}
-                    className="w-1/3 bg-white hover:bg-slate-200 text-slate-200 text-xs font-bold py-3 rounded-xl transition"
+                    className="w-1/3 bg-white hover:bg-slate-200 text-slate-900 text-xs font-bold py-3 rounded-xl transition"
                   >
                     Voltar
                   </button>
@@ -446,7 +489,7 @@ export default function AuthModal({
                   <button
                     type="button"
                     onClick={() => setStep(3)}
-                    className="w-1/3 bg-white hover:bg-slate-200 text-slate-200 text-xs font-bold py-3 rounded-xl transition"
+                    className="w-1/3 bg-white hover:bg-slate-200 text-slate-900 text-xs font-bold py-3 rounded-xl transition"
                   >
                     Voltar
                   </button>
