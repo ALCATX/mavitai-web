@@ -2,17 +2,29 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Cake,
   Camera,
   CameraOff,
+  Check,
+  Gift,
   Heart,
+  Lock,
+  Maximize2,
   MessageCircle,
+  Minimize2,
+  PlusCircle,
   Radio,
   Send,
+  Share2,
   Sparkles,
   Trash2,
+  UserCheck,
+  UserPlus,
   Users,
   Video,
 } from 'lucide-react';
+import { ExtendedUserProfile } from '@/components/UserMenuModal';
+import { getSupabaseClient } from '@/lib/supabase';
 
 interface FeedComment {
   id: string;
@@ -21,11 +33,22 @@ interface FeedComment {
   createdAt: string;
 }
 
+interface LiveGiftEntry {
+  id: string;
+  sender: string;
+  giftLabel: string;
+  costMv: number;
+  createdAt: string;
+}
+
 type PostMediaType = 'text_photo' | 'short_video' | 'live';
 
 interface SocialPost {
   id: string;
   author: string;
+  authorAvatar?: string;
+  communityId?: string;
+  communityName?: string;
   category: 'Treino' | 'Nutrição' | 'Conquista';
   mediaType: PostMediaType;
   content: string;
@@ -35,19 +58,42 @@ interface SocialPost {
   liveTitle?: string;
   isLiveEnded?: boolean;
   liveStartedAt?: string;
+  liveStartedTimestamp?: number;
   likes: number;
   likedBy: string[];
   likedByMe: boolean;
   comments: FeedComment[];
+  gifts?: LiveGiftEntry[];
   createdAt: string;
+}
+
+interface CommunityItem {
+  id: string;
+  name: string;
+  category: 'Treino' | 'Nutrição' | 'Corrida' | 'Estilo de Vida';
+  description: string;
+  members: string[];
+  createdBy: string;
 }
 
 interface SocialFeedCardProps {
   userName: string;
+  userAvatar?: string;
+  userProfile?: ExtendedUserProfile;
+  isAuthenticated?: boolean;
+  onRequireAuth?: () => void;
   onEarnMavicoins: (amount: number) => boolean;
 }
 
 const FEED_STORAGE_KEY = 'mavitai_social_feed_posts';
+const FOLLOWING_STORAGE_KEY = 'mavitai_social_following_v1';
+const COMMUNITIES_STORAGE_KEY = 'mavitai_social_communities_v1';
+
+const LIVE_GIFTS = [
+  { id: 'energia', label: '⚡ Raio de Energia', cost: 10 },
+  { id: 'foco', label: '🔥 Foco Total', cost: 25 },
+  { id: 'trofeu', label: '🏆 Troféu Mavitai', cost: 50 },
+];
 
 const EXAMPLE_AUTHORS = ['camila rocha', 'lucas mendes'];
 const EXAMPLE_CONTENTS = [
@@ -70,18 +116,107 @@ function isExamplePost(post: SocialPost): boolean {
   return false;
 }
 
-function LiveCameraPreview({
+function isBirthdayToday(isoDate?: string): boolean {
+  if (!isoDate) return false;
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return false;
+  const month = Number(parts[1]);
+  const day = Number(parts[2]);
+  const now = new Date();
+  return now.getMonth() + 1 === month && now.getDate() === day;
+}
+
+function mapDbRowToPost(row: Record<string, unknown>, currentUser: string): SocialPost {
+  const likedByList = Array.isArray(row.liked_by)
+    ? (row.liked_by as string[]).filter(Boolean)
+    : [];
+  const commentsList = Array.isArray(row.comments)
+    ? (row.comments as FeedComment[])
+    : [];
+  const giftsList = Array.isArray(row.gifts)
+    ? (row.gifts as LiveGiftEntry[])
+    : [];
+  const rawLikes = typeof row.likes_count === 'number' ? row.likes_count : likedByList.length;
+
+  return {
+    id: String(row.id || `post-${Date.now()}`),
+    author: String(row.author || 'Atleta Mavitai'),
+    authorAvatar: typeof row.author_avatar === 'string' ? row.author_avatar : undefined,
+    communityId: typeof row.community_id === 'string' ? row.community_id : undefined,
+    communityName: typeof row.community_name === 'string' ? row.community_name : undefined,
+    category:
+      row.category === 'Nutrição' || row.category === 'Conquista'
+        ? row.category
+        : 'Treino',
+    mediaType:
+      row.media_type === 'short_video' || row.media_type === 'live'
+        ? row.media_type
+        : 'text_photo',
+    content: String(row.content || ''),
+    imageUrl: typeof row.image_url === 'string' ? row.image_url : undefined,
+    videoUrl: typeof row.video_url === 'string' ? row.video_url : undefined,
+    videoError: false,
+    liveTitle: typeof row.live_title === 'string' ? row.live_title : undefined,
+    isLiveEnded: Boolean(row.is_live_ended),
+    liveStartedAt: typeof row.live_started_at === 'string' ? row.live_started_at : undefined,
+    liveStartedTimestamp:
+      typeof row.live_started_timestamp === 'number'
+        ? row.live_started_timestamp
+        : undefined,
+    likes: Math.max(rawLikes, likedByList.length),
+    likedBy: likedByList,
+    likedByMe: likedByList.includes(currentUser),
+    comments: commentsList,
+    gifts: giftsList,
+    createdAt: String(row.created_label || 'Agora'),
+  };
+}
+
+function mapPostToDbRow(post: SocialPost) {
+  return {
+    id: post.id,
+    author: post.author,
+    author_avatar: post.authorAvatar || null,
+    community_id: post.communityId || null,
+    community_name: post.communityName || null,
+    category: post.category,
+    media_type: post.mediaType,
+    content: post.content,
+    image_url: post.imageUrl || null,
+    video_url:
+      post.videoUrl && !post.videoUrl.startsWith('blob:')
+        ? post.videoUrl
+        : null,
+    live_title: post.liveTitle || null,
+    is_live_ended: Boolean(post.isLiveEnded),
+    live_started_at: post.liveStartedAt || null,
+    live_started_timestamp: post.liveStartedTimestamp || null,
+    likes_count: post.likes,
+    liked_by: post.likedBy,
+    comments: post.comments,
+    gifts: post.gifts || [],
+    created_label: post.createdAt,
+  };
+}
+
+function LiveRoomBox({
   stream,
   isLiveEnded,
   title,
+  gifts,
   onToggleCamera,
+  onSendGift,
 }: {
   stream: MediaStream | null;
   isLiveEnded?: boolean;
   title?: string;
+  gifts: LiveGiftEntry[];
   onToggleCamera: () => void;
+  onSendGift: (giftLabel: string, costMv: number) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -93,57 +228,170 @@ function LiveCameraPreview({
     }
   }, [stream, isLiveEnded]);
 
-  return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-base font-bold text-white">
-          {title || 'Live da Comunidade'}
-        </h3>
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
 
-        {!isLiveEnded && (
-          <button
-            type="button"
-            onClick={onToggleCamera}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition cursor-pointer"
+  const handleToggleFullscreen = async () => {
+    const container = boxRef.current;
+    if (!container) return;
+
+    try {
+      if (!document.fullscreenElement && container.requestFullscreen) {
+        await container.requestFullscreen();
+        setIsFullscreen(true);
+        return;
+      }
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+        return;
+      }
+    } catch {}
+
+    setIsFullscreen((prev) => !prev);
+  };
+
+  return (
+    <div
+      ref={boxRef}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 bg-slate-950 text-white p-4 sm:p-6 flex flex-col justify-between overflow-y-auto'
+          : 'rounded-xl border border-rose-500/30 bg-gradient-to-br from-slate-950 via-[#10192d] to-rose-950/60 text-white p-4 sm:p-5 space-y-3'
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-bold text-white">
+            {title || 'Live da Comunidade Mavitai'}
+          </h3>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={handleToggleFullscreen}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white/10 hover:bg-white/20 text-white border border-white/20 transition cursor-pointer"
+            >
+              {isFullscreen ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>Sair da Tela Cheia</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Tela Cheia</span>
+                </>
+              )}
+            </button>
+
+            {!isLiveEnded && (
+              <button
+                type="button"
+                onClick={onToggleCamera}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>{stream ? 'Desligar Câmera' : 'Ligar Câmera'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {stream && !isLiveEnded ? (
+          <div
+            className={
+              isFullscreen
+                ? 'overflow-hidden rounded-xl border border-rose-500/40 bg-black w-full max-h-[65vh] aspect-video mx-auto'
+                : 'overflow-hidden rounded-xl border border-rose-500/40 bg-black aspect-video max-h-80 w-full'
+            }
           >
-            <Camera className="w-3.5 h-3.5" />
-            <span>{stream ? 'Desligar Câmera' : 'Ligar Câmera'}</span>
-          </button>
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full h-full object-cover"
+            />
+          </div>
+        ) : (
+          <div className="rounded-xl bg-black/55 border border-white/10 p-4">
+            <p className="text-xs text-slate-300">
+              {isLiveEnded
+                ? 'Esta transmissão ao vivo foi encerrada e a câmera foi desligada.'
+                : 'Clique em "Ligar Câmera" para mostrar sua imagem ao vivo ou use "Tela Cheia" para ampliar a visualização.'}
+            </p>
+          </div>
         )}
       </div>
 
-      {stream && !isLiveEnded ? (
-        <div className="overflow-hidden rounded-xl border border-rose-500/40 bg-black aspect-video max-h-80 w-full">
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            className="w-full h-full object-cover"
-          />
+      <div className="pt-3 border-t border-white/15 space-y-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-300">
+            <Gift className="w-3.5 h-3.5" />
+            <span>Enviar Presente (MV)</span>
+          </span>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {LIVE_GIFTS.map((gift) => (
+              <button
+                key={gift.id}
+                type="button"
+                onClick={() => onSendGift(gift.label, gift.cost)}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-400/30 transition cursor-pointer"
+              >
+                {gift.label} • {gift.cost} MV
+              </button>
+            ))}
+          </div>
         </div>
-      ) : (
-        <div className="rounded-xl bg-black/55 border border-white/10 p-4">
-          <p className="text-xs text-slate-300">
-            {isLiveEnded
-              ? 'Esta transmissão ao vivo foi encerrada e a câmera foi desligada.'
-              : 'Clique em "Ligar Câmera" para mostrar sua imagem ao vivo nesta transmissão.'}
-          </p>
-        </div>
-      )}
+
+        {gifts.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {gifts.slice(-5).map((g) => (
+              <span
+                key={g.id}
+                className="text-[11px] bg-white/10 border border-white/10 rounded-full px-2.5 py-0.5 text-slate-100"
+              >
+                <strong>{g.sender}</strong> enviou {g.giftLabel} ({g.costMv} MV)
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
 
 export default function SocialFeedCard({
   userName,
+  userAvatar,
+  userProfile,
+  isAuthenticated = true,
+  onRequireAuth,
   onEarnMavicoins,
 }: SocialFeedCardProps) {
   const [posts, setPosts] = useState<SocialPost[]>([]);
+  const [following, setFollowing] = useState<string[]>([]);
+  const [communities, setCommunities] = useState<CommunityItem[]>([]);
+  const [selectedCommunityId, setSelectedCommunityId] = useState<string>('all');
   const [hydrated, setHydrated] = useState<boolean>(false);
   const [feedFilter, setFeedFilter] = useState<'all' | PostMediaType>('all');
 
+  const [showCreateCommunity, setShowCreateCommunity] = useState<boolean>(false);
+  const [newCommunityName, setNewCommunityName] = useState<string>('');
+  const [newCommunityCategory, setNewCommunityCategory] =
+    useState<CommunityItem['category']>('Treino');
+  const [newCommunityDesc, setNewCommunityDesc] = useState<string>('');
+
   const [mediaType, setMediaType] = useState<PostMediaType>('text_photo');
+  const [selectedPostCommunityId, setSelectedPostCommunityId] =
+    useState<string>('');
   const [newContent, setNewContent] = useState<string>('');
   const [newCategory, setNewCategory] =
     useState<SocialPost['category']>('Treino');
@@ -158,7 +406,10 @@ export default function SocialFeedCard({
   const [liveStream, setLiveStream] = useState<MediaStream | null>(null);
   const [isCameraLoading, setIsCameraLoading] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [isComposerCameraFullscreen, setIsComposerCameraFullscreen] =
+    useState<boolean>(false);
   const composerVideoRef = useRef<HTMLVideoElement | null>(null);
+  const composerCameraBoxRef = useRef<HTMLDivElement | null>(null);
 
   const [commentInputs, setCommentInputs] = useState<Record<string, string>>(
     {}
@@ -167,38 +418,138 @@ export default function SocialFeedCard({
     null
   );
   const [openLikesPostId, setOpenLikesPostId] = useState<string | null>(null);
+  const [openSharePostId, setOpenSharePostId] = useState<string | null>(null);
+  const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
+
+  const currentUser = userName.trim() || 'Atleta Mavitai';
+
+  const ensureAuth = (actionLabel: string): boolean => {
+    if (isAuthenticated) return true;
+    setFeedback(`Faça login para ${actionLabel}.`);
+    onRequireAuth?.();
+    return false;
+  };
+
+  const syncPostToSupabase = async (post: SocialPost) => {
+    const sb = getSupabaseClient();
+    if (!sb) return;
+    await sb.from('posts').upsert(mapPostToDbRow(post));
+  };
 
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(FEED_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          const sanitized: SocialPost[] = parsed
-            .filter((p: SocialPost) => p && !isExamplePost(p))
-            .map((p: SocialPost) => {
-              const likedByList = Array.isArray(p.likedBy)
-                ? p.likedBy.filter(Boolean)
-                : [];
-              const count =
-                typeof p.likes === 'number' ? p.likes : likedByList.length;
-              return {
-                ...p,
-                likedBy: likedByList,
-                likes: Math.max(count, likedByList.length),
-                comments: Array.isArray(p.comments) ? p.comments : [],
-                videoUrl:
-                  p.videoUrl && p.videoUrl.startsWith('blob:')
-                    ? undefined
-                    : p.videoUrl,
-              };
-            });
-          setPosts(sanitized);
+    let active = true;
+
+    const loadInitialData = async () => {
+      let localPosts: SocialPost[] = [];
+      let localCommunities: CommunityItem[] = [];
+
+      try {
+        const saved = localStorage.getItem(FEED_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            localPosts = parsed
+              .filter((p: SocialPost) => p && !isExamplePost(p))
+              .map((p: SocialPost) => {
+                const likedByList = Array.isArray(p.likedBy)
+                  ? p.likedBy.filter(Boolean)
+                  : [];
+                const count =
+                  typeof p.likes === 'number' ? p.likes : likedByList.length;
+                return {
+                  ...p,
+                  likedBy: likedByList,
+                  likedByMe: likedByList.includes(currentUser),
+                  likes: Math.max(count, likedByList.length),
+                  comments: Array.isArray(p.comments) ? p.comments : [],
+                  gifts: Array.isArray(p.gifts) ? p.gifts : [],
+                  videoUrl:
+                    p.videoUrl && p.videoUrl.startsWith('blob:')
+                      ? undefined
+                      : p.videoUrl,
+                };
+              });
+          }
+        }
+
+        const savedFollowing = localStorage.getItem(FOLLOWING_STORAGE_KEY);
+        if (savedFollowing) {
+          const parsedFollowing = JSON.parse(savedFollowing);
+          if (Array.isArray(parsedFollowing) && active) {
+            setFollowing(
+              parsedFollowing.filter((x): x is string => typeof x === 'string')
+            );
+          }
+        }
+
+        const savedCommunities = localStorage.getItem(COMMUNITIES_STORAGE_KEY);
+        if (savedCommunities) {
+          const parsedCommunities = JSON.parse(savedCommunities);
+          if (Array.isArray(parsedCommunities)) {
+            localCommunities = parsedCommunities;
+          }
+        }
+      } catch {}
+
+      const sb = getSupabaseClient();
+      if (sb) {
+        const [{ data: dbPosts }, { data: dbCommunities }] = await Promise.all([
+          sb
+            .from('posts')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(100),
+          sb
+            .from('communities')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(100),
+        ]);
+
+        if (active && Array.isArray(dbPosts) && dbPosts.length > 0) {
+          const mapped = dbPosts
+            .map((row) => mapDbRowToPost(row as Record<string, unknown>, currentUser))
+            .filter((p) => !isExamplePost(p));
+          const byId = new Map<string, SocialPost>();
+          for (const item of [...mapped, ...localPosts]) {
+            if (!byId.has(item.id)) byId.set(item.id, item);
+          }
+          localPosts = Array.from(byId.values());
+        }
+
+        if (active && Array.isArray(dbCommunities) && dbCommunities.length > 0) {
+          const mappedComms: CommunityItem[] = dbCommunities.map((c) => ({
+            id: String(c.id),
+            name: String(c.name || ''),
+            category:
+              c.category === 'Nutrição' ||
+              c.category === 'Corrida' ||
+              c.category === 'Estilo de Vida'
+                ? c.category
+                : 'Treino',
+            description: String(c.description || ''),
+            members: Array.isArray(c.members) ? (c.members as string[]) : [],
+            createdBy: String(c.created_by || ''),
+          }));
+          const commMap = new Map<string, CommunityItem>();
+          for (const item of [...mappedComms, ...localCommunities]) {
+            if (!commMap.has(item.id)) commMap.set(item.id, item);
+          }
+          localCommunities = Array.from(commMap.values());
         }
       }
-    } catch {}
-    setHydrated(true);
-  }, []);
+
+      if (!active) return;
+      setPosts(localPosts);
+      setCommunities(localCommunities);
+      setHydrated(true);
+    };
+
+    loadInitialData();
+    return () => {
+      active = false;
+    };
+  }, [currentUser]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -213,14 +564,27 @@ export default function SocialFeedCard({
               : p.videoUrl,
         }));
       localStorage.setItem(FEED_STORAGE_KEY, JSON.stringify(serializable));
+      localStorage.setItem(FOLLOWING_STORAGE_KEY, JSON.stringify(following));
+      localStorage.setItem(
+        COMMUNITIES_STORAGE_KEY,
+        JSON.stringify(communities)
+      );
     } catch {}
-  }, [hydrated, posts]);
+  }, [hydrated, posts, following, communities]);
 
   useEffect(() => {
     const el = composerVideoRef.current;
     if (!el) return;
     el.srcObject = liveStream;
-  }, [liveStream, mediaType]);
+  }, [liveStream, mediaType, isComposerCameraFullscreen]);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsComposerCameraFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -230,15 +594,116 @@ export default function SocialFeedCard({
     };
   }, [liveStream]);
 
+  const handleToggleComposerCameraFullscreen = async () => {
+    const container = composerCameraBoxRef.current;
+    if (!container) return;
+
+    try {
+      if (!document.fullscreenElement && container.requestFullscreen) {
+        await container.requestFullscreen();
+        setIsComposerCameraFullscreen(true);
+        return;
+      }
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+        setIsComposerCameraFullscreen(false);
+        return;
+      }
+    } catch {}
+
+    setIsComposerCameraFullscreen((prev) => !prev);
+  };
+
   const stopCamera = () => {
     if (liveStream) {
       liveStream.getTracks().forEach((track) => track.stop());
       setLiveStream(null);
     }
     setCameraError(null);
+    setIsComposerCameraFullscreen(false);
+  };
+
+  const handleCreateCommunity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ensureAuth('criar comunidades')) return;
+
+    const cleanName = newCommunityName.trim();
+    if (!cleanName) {
+      setFeedback('Informe o nome da comunidade.');
+      return;
+    }
+
+    const created: CommunityItem = {
+      id: `comm-${Date.now()}`,
+      name: cleanName,
+      category: newCommunityCategory,
+      description:
+        newCommunityDesc.trim() ||
+        'Comunidade da rede Mavitai para troca de rotina e evolução.',
+      members: [currentUser],
+      createdBy: currentUser,
+    };
+
+    setCommunities((prev) => [created, ...prev]);
+    setSelectedCommunityId(created.id);
+    setSelectedPostCommunityId(created.id);
+    setNewCommunityName('');
+    setNewCommunityDesc('');
+    setShowCreateCommunity(false);
+    setFeedback(`Comunidade "${cleanName}" criada!`);
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      await sb.from('communities').upsert({
+        id: created.id,
+        name: created.name,
+        category: created.category,
+        description: created.description,
+        members: created.members,
+        created_by: created.createdBy,
+      });
+    }
+  };
+
+  const handleToggleJoinCommunity = async (communityId: string) => {
+    if (!ensureAuth('participar de comunidades')) return;
+
+    let updatedComm: CommunityItem | null = null;
+    setCommunities((prev) =>
+      prev.map((c) => {
+        if (c.id !== communityId) return c;
+        const isMember = c.members.includes(currentUser);
+        const nextMembers = isMember
+          ? c.members.filter((m) => m !== currentUser)
+          : [...c.members, currentUser];
+        updatedComm = { ...c, members: nextMembers };
+        return updatedComm;
+      })
+    );
+
+    const sb = getSupabaseClient();
+    if (sb && updatedComm) {
+      await sb
+        .from('communities')
+        .update({ members: (updatedComm as CommunityItem).members })
+        .eq('id', communityId);
+    }
+  };
+
+  const handleToggleFollow = (targetName: string) => {
+    if (!ensureAuth('seguir membros da comunidade')) return;
+    const clean = targetName.trim();
+    if (!clean) return;
+    setFollowing((prev) =>
+      prev.includes(clean)
+        ? prev.filter((item) => item !== clean)
+        : [...prev, clean]
+    );
   };
 
   const handleStartCamera = async () => {
+    if (!ensureAuth('ligar a câmera da live')) return;
+
     if (liveStream) {
       stopCamera();
       return;
@@ -283,6 +748,7 @@ export default function SocialFeedCard({
   };
 
   const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!ensureAuth('anexar foto')) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -304,6 +770,7 @@ export default function SocialFeedCard({
   };
 
   const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!ensureAuth('enviar vídeo curto')) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -320,6 +787,7 @@ export default function SocialFeedCard({
   };
 
   const handleApplyVideoLink = () => {
+    if (!ensureAuth('anexar link de vídeo')) return;
     const cleanUrl = videoLinkInput.trim();
     if (!cleanUrl) return;
     setVideoUrl(cleanUrl);
@@ -328,8 +796,10 @@ export default function SocialFeedCard({
     setFeedback('Link de vídeo anexado à publicação.');
   };
 
-  const handleCreatePost = (e: React.FormEvent) => {
+  const handleCreatePost = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensureAuth('publicar no feed')) return;
+
     const text = newContent.trim();
 
     if (mediaType === 'live' && !liveTitle.trim() && !text && !liveStream) {
@@ -345,18 +815,31 @@ export default function SocialFeedCard({
       return;
     }
 
-    const authorName = userName.trim() || 'Atleta Mavitai';
     const rewardAmount =
-      mediaType === 'live' ? 20 : mediaType === 'short_video' ? 15 : 10;
+      mediaType === 'live'
+        ? 5
+        : mediaType === 'short_video'
+          ? 4
+          : imagePreview
+            ? 2
+            : 1;
 
-    const nowTime = new Date().toLocaleTimeString('pt-BR', {
+    const nowMs = Date.now();
+    const nowTime = new Date(nowMs).toLocaleTimeString('pt-BR', {
       hour: '2-digit',
       minute: '2-digit',
     });
 
+    const chosenCommunity = communities.find(
+      (c) => c.id === selectedPostCommunityId
+    );
+
     const createdPost: SocialPost = {
-      id: `post-${Date.now()}`,
-      author: authorName,
+      id: `post-${nowMs}`,
+      author: currentUser,
+      authorAvatar: userAvatar,
+      communityId: chosenCommunity?.id,
+      communityName: chosenCommunity?.name,
       category: newCategory,
       mediaType,
       content:
@@ -371,14 +854,16 @@ export default function SocialFeedCard({
       videoError: false,
       liveTitle:
         mediaType === 'live'
-          ? liveTitle.trim() || `Live de ${newCategory} — ${authorName}`
+          ? liveTitle.trim() || `Live de ${newCategory} — ${currentUser}`
           : undefined,
       isLiveEnded: false,
       liveStartedAt: nowTime,
+      liveStartedTimestamp: mediaType === 'live' ? nowMs : undefined,
       likes: 0,
       likedBy: [],
       likedByMe: false,
       comments: [],
+      gifts: [],
       createdAt: mediaType === 'live' ? `Ao vivo desde ${nowTime}` : 'Agora',
     };
 
@@ -388,52 +873,121 @@ export default function SocialFeedCard({
     setVideoUrl(undefined);
     setVideoLinkInput('');
     setLiveTitle('');
+    setIsComposerCameraFullscreen(false);
+
+    await syncPostToSupabase(createdPost);
 
     const earned = onEarnMavicoins(rewardAmount);
     setFeedback(
       earned
-        ? `Publicado no feed! Você ganhou +${rewardAmount} MV.`
+        ? mediaType === 'live'
+          ? `Live iniciada! Você ganhou +${rewardAmount} MV iniciais (complete 40 min para ganhar mais +195 MV, totalizando 200 MV).`
+          : `Publicado no feed! Você ganhou +${rewardAmount} MV.`
         : 'Publicado no feed!'
     );
   };
 
-  const handleToggleLike = (postId: string) => {
-    const actorName = userName.trim() || 'Atleta Mavitai';
+  const handleSendLiveGift = async (
+    postId: string,
+    giftLabel: string,
+    costMv: number
+  ) => {
+    if (!ensureAuth('enviar presentes na live')) return;
+
+    const entry: LiveGiftEntry = {
+      id: `gift-${Date.now()}`,
+      sender: currentUser,
+      giftLabel,
+      costMv,
+      createdAt: 'Agora',
+    };
+
+    let updated: SocialPost | null = null;
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        updated = {
+          ...p,
+          gifts: [...(p.gifts || []), entry],
+        };
+        return updated;
+      })
+    );
+
+    setFeedback(`${giftLabel} enviado para a live!`);
+    if (updated) {
+      await syncPostToSupabase(updated);
+    }
+  };
+
+  const handleToggleLike = async (postId: string) => {
+    if (!ensureAuth('curtir publicações')) return;
+
+    let updated: SocialPost | null = null;
     setPosts((prev) =>
       prev.map((post) => {
         if (post.id !== postId) return post;
         const currentList = Array.isArray(post.likedBy) ? post.likedBy : [];
         const nextLiked = !post.likedByMe;
         const updatedList = nextLiked
-          ? Array.from(new Set([...currentList, actorName]))
-          : currentList.filter((name) => name !== actorName);
-        return {
+          ? Array.from(new Set([...currentList, currentUser]))
+          : currentList.filter((name) => name !== currentUser);
+        updated = {
           ...post,
           likedByMe: nextLiked,
           likedBy: updatedList,
           likes: updatedList.length,
         };
+        return updated;
       })
     );
+
+    if (updated) {
+      await syncPostToSupabase(updated);
+    }
   };
 
-  const handleToggleLiveStatus = (postId: string) => {
+  const handleToggleLiveStatus = async (postId: string) => {
+    if (!ensureAuth('gerenciar transmissões ao vivo')) return;
+
+    let updated: SocialPost | null = null;
+    let bonusReached40Min = false;
+
     setPosts((prev) =>
       prev.map((post) => {
         if (post.id !== postId || post.mediaType !== 'live') return post;
         const ending = !post.isLiveEnded;
         if (ending) {
           stopCamera();
+          const startedMs = post.liveStartedTimestamp || Date.now();
+          const elapsedMinutes = (Date.now() - startedMs) / 60000;
+          if (elapsedMinutes >= 40) {
+            bonusReached40Min = true;
+          }
         }
-        return {
+        updated = {
           ...post,
           isLiveEnded: ending,
           createdAt: ending
             ? 'Live encerrada'
             : `Ao vivo desde ${post.liveStartedAt || 'agora'}`,
         };
+        return updated;
       })
     );
+
+    if (bonusReached40Min) {
+      const credited = onEarnMavicoins(195);
+      if (credited) {
+        setFeedback(
+          'Parabéns! Live com 40+ minutos concluída: +195 MV extras (200 MV no total)!'
+        );
+      }
+    }
+
+    if (updated) {
+      await syncPostToSupabase(updated);
+    }
   };
 
   const handleMarkVideoError = (postId: string) => {
@@ -444,43 +998,109 @@ export default function SocialFeedCard({
     );
   };
 
-  const handleAddComment = (e: React.FormEvent, postId: string) => {
+  const handleAddComment = async (e: React.FormEvent, postId: string) => {
     e.preventDefault();
+    if (!ensureAuth('comentar nas publicações')) return;
+
     const rawText = (commentInputs[postId] || '').trim();
     if (!rawText) return;
 
-    const commenterName = userName.trim() || 'Atleta Mavitai';
     const newComment: FeedComment = {
       id: `c-${Date.now()}`,
-      author: commenterName,
+      author: currentUser,
       text: rawText,
       createdAt: 'Agora',
     };
 
+    let updated: SocialPost | null = null;
     setPosts((prev) =>
-      prev.map((post) =>
-        post.id === postId
-          ? { ...post, comments: [...post.comments, newComment] }
-          : post
-      )
+      prev.map((post) => {
+        if (post.id !== postId) return post;
+        updated = { ...post, comments: [...post.comments, newComment] };
+        return updated;
+      })
     );
 
     setCommentInputs((prev) => ({ ...prev, [postId]: '' }));
     setOpenCommentsPostId(postId);
+
+    if (updated) {
+      await syncPostToSupabase(updated);
+    }
   };
 
-  const handleDeletePost = (postId: string) => {
+  const handleDeletePost = async (postId: string) => {
+    if (!ensureAuth('excluir publicações')) return;
     const target = posts.find((p) => p.id === postId);
     if (target?.mediaType === 'live') {
       stopCamera();
     }
     setPosts((prev) => prev.filter((post) => post.id !== postId));
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      await sb.from('posts').delete().eq('id', postId);
+    }
   };
 
-  const visiblePosts =
-    feedFilter === 'all'
-      ? posts
-      : posts.filter((p) => p.mediaType === feedFilter);
+  const handleShareTarget = async (
+    post: SocialPost,
+    network: 'instagram' | 'facebook' | 'x' | 'whatsapp'
+  ) => {
+    const pageUrl =
+      typeof window !== 'undefined' ? window.location.href : 'https://mavitai.app';
+    const shareText = `${post.author} na Mavitai: "${post.content}"`;
+    const encodedText = encodeURIComponent(shareText);
+    const encodedUrl = encodeURIComponent(pageUrl);
+
+    if (network === 'whatsapp') {
+      window.open(
+        `https://wa.me/?text=${encodeURIComponent(`${shareText} ${pageUrl}`)}`,
+        '_blank',
+        'noopener,noreferrer'
+      );
+      return;
+    }
+
+    if (network === 'facebook') {
+      window.open(
+        `https://www.facebook.com/sharer/sharer.php?u=${encodedUrl}&quote=${encodedText}`,
+        '_blank',
+        'noopener,noreferrer'
+      );
+      return;
+    }
+
+    if (network === 'x') {
+      window.open(
+        `https://twitter.com/intent/tweet?text=${encodedText}&url=${encodedUrl}`,
+        '_blank',
+        'noopener,noreferrer'
+      );
+      return;
+    }
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(`${shareText} ${pageUrl}`);
+        setCopiedPostId(post.id);
+        setTimeout(() => setCopiedPostId(null), 2500);
+      }
+    } catch {}
+    window.open('https://www.instagram.com/', '_blank', 'noopener,noreferrer');
+  };
+
+  const visiblePosts = posts.filter((p) => {
+    const matchesMedia = feedFilter === 'all' || p.mediaType === feedFilter;
+    const matchesCommunity =
+      selectedCommunityId === 'all' || p.communityId === selectedCommunityId;
+    return matchesMedia && matchesCommunity;
+  });
+
+  const showBirthdayCelebration =
+    isAuthenticated &&
+    userProfile?.privacy?.showBirthday !== false &&
+    isBirthdayToday(userProfile?.birthDate);
 
   return (
     <section className="max-w-6xl mx-auto my-10 bg-white rounded-2xl p-6 border border-slate-200 space-y-6">
@@ -488,18 +1108,165 @@ export default function SocialFeedCard({
         <div>
           <h2 className="text-2xl font-bold flex items-center gap-2 text-slate-900">
             <Users className="w-6 h-6 text-emerald-600" />
-            Feed da Comunidade Mavitai
+            Feed e Comunidades Mavitai
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Publique fotos, vídeos curtos e lives com câmera, curta postagens e comente.
+            Crie comunidades, publique fotos, vídeos curtos e lives, curta, comente, envie presentes e compartilhe.
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 text-xs font-bold bg-emerald-600/15 text-emerald-700 border border-emerald-500/30 px-3 py-1 rounded-full self-start sm:self-auto">
           <Sparkles className="w-3.5 h-3.5" />
-          +10 a +20 MV por publicação
+          Post 1 MV • Foto 2 MV • Vídeo 4 MV • Live até 200 MV
         </span>
       </div>
 
+      {showBirthdayCelebration && (
+        <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 flex items-center justify-between gap-2 text-xs text-emerald-950">
+          <span className="inline-flex items-center gap-2 font-bold">
+            <Cake className="w-4 h-4 text-emerald-600 shrink-0" />
+            Feliz aniversário, {currentUser}! A Mavitai e seus seguidores celebram o seu dia.
+          </span>
+        </div>
+      )}
+
+      {!isAuthenticated && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <span className="inline-flex items-center gap-2 font-semibold">
+            <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+            Faça login para criar comunidades, publicar, curtir, comentar ou seguir.
+          </span>
+          {onRequireAuth && (
+            <button
+              type="button"
+              onClick={onRequireAuth}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold hover:bg-slate-800 transition cursor-pointer"
+            >
+              Entrar agora
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* BLOCO DE COMUNIDADES */}
+      <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+              Comunidades
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedCommunityId('all')}
+              className={`px-3 py-1 rounded-full text-xs font-bold transition cursor-pointer ${
+                selectedCommunityId === 'all'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              Todas ({posts.length})
+            </button>
+            {communities.map((comm) => {
+              const isMember = comm.members.includes(currentUser);
+              return (
+                <div
+                  key={comm.id}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white pl-3 pr-1.5 py-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCommunityId(comm.id)}
+                    className={`font-bold cursor-pointer ${
+                      selectedCommunityId === comm.id
+                        ? 'text-emerald-700'
+                        : 'text-slate-800 hover:text-emerald-700'
+                    }`}
+                  >
+                    {comm.name}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleJoinCommunity(comm.id)}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer ${
+                      isMember
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {isMember ? 'Membro' : 'Entrar'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!ensureAuth('criar comunidades')) return;
+              setShowCreateCommunity((prev) => !prev);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-slate-950 text-xs font-extrabold transition cursor-pointer"
+          >
+            <PlusCircle className="w-3.5 h-3.5" />
+            <span>Criar Comunidade</span>
+          </button>
+        </div>
+
+        {showCreateCommunity && (
+          <form
+            onSubmit={handleCreateCommunity}
+            className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <input
+                type="text"
+                value={newCommunityName}
+                onChange={(e) => setNewCommunityName(e.target.value)}
+                placeholder="Nome da comunidade"
+                className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+              />
+              <select
+                value={newCommunityCategory}
+                onChange={(e) =>
+                  setNewCommunityCategory(
+                    e.target.value as CommunityItem['category']
+                  )
+                }
+                className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="Treino">Treino</option>
+                <option value="Nutrição">Nutrição</option>
+                <option value="Corrida">Corrida</option>
+                <option value="Estilo de Vida">Estilo de Vida</option>
+              </select>
+              <input
+                type="text"
+                value={newCommunityDesc}
+                onChange={(e) => setNewCommunityDesc(e.target.value)}
+                placeholder="Descrição curta da comunidade"
+                className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCreateCommunity(false)}
+                className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+              >
+                Salvar Comunidade
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* FORMULÁRIO DE POSTAGEM */}
       <form
         onSubmit={handleCreatePost}
         className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 space-y-3"
@@ -535,7 +1302,22 @@ export default function SocialFeedCard({
             })}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {communities.length > 0 && (
+              <select
+                value={selectedPostCommunityId}
+                onChange={(e) => setSelectedPostCommunityId(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="">Feed Geral</option>
+                {communities.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    Comunidade: {c.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
             {(['Treino', 'Nutrição', 'Conquista'] as const).map((cat) => (
               <button
                 key={cat}
@@ -554,59 +1336,94 @@ export default function SocialFeedCard({
         </div>
 
         {mediaType === 'live' && (
-          <div className="rounded-xl border border-rose-200 bg-slate-950 text-white p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-extrabold uppercase tracking-wider text-rose-400">
-                Câmera da Live
-              </span>
+          <div
+            ref={composerCameraBoxRef}
+            className={
+              isComposerCameraFullscreen
+                ? 'fixed inset-0 z-50 bg-slate-950 text-white p-4 sm:p-6 flex flex-col justify-between gap-4 overflow-y-auto'
+                : 'rounded-xl border border-rose-200 bg-slate-950 text-white p-4 space-y-3'
+            }
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-rose-400">
+                  Câmera da Live
+                </span>
 
-              <button
-                type="button"
-                onClick={handleStartCamera}
-                disabled={isCameraLoading}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
-                  liveStream
-                    ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                    : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                }`}
-              >
-                {liveStream ? (
-                  <>
-                    <CameraOff className="w-4 h-4" />
-                    <span>Desligar Câmera</span>
-                  </>
-                ) : (
-                  <>
-                    <Camera className="w-4 h-4" />
-                    <span>
-                      {isCameraLoading ? 'Abrindo câmera...' : 'Ligar Câmera'}
-                    </span>
-                  </>
-                )}
-              </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleToggleComposerCameraFullscreen}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white/10 hover:bg-white/20 text-white border border-white/20 transition cursor-pointer"
+                  >
+                    {isComposerCameraFullscreen ? (
+                      <>
+                        <Minimize2 className="w-4 h-4" />
+                        <span>Sair da Tela Cheia</span>
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="w-4 h-4" />
+                        <span>Tela Cheia</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleStartCamera}
+                    disabled={isCameraLoading}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                      liveStream
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    }`}
+                  >
+                    {liveStream ? (
+                      <>
+                        <CameraOff className="w-4 h-4" />
+                        <span>Desligar Câmera</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera className="w-4 h-4" />
+                        <span>
+                          {isCameraLoading ? 'Abrindo câmera...' : 'Ligar Câmera'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {liveStream ? (
+                <div
+                  className={
+                    isComposerCameraFullscreen
+                      ? 'overflow-hidden rounded-xl border border-white/15 bg-black aspect-video max-h-[65vh] w-full mx-auto'
+                      : 'overflow-hidden rounded-xl border border-white/15 bg-black aspect-video max-h-72 w-full'
+                  }
+                >
+                  <video
+                    ref={composerVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-white/20 bg-white/5 p-5 text-center text-xs text-slate-300">
+                  Clique em <strong>Ligar Câmera</strong> para visualizar sua transmissão ao vivo ou use <strong>Tela Cheia</strong> para ampliar.
+                </div>
+              )}
+
+              {cameraError && (
+                <p className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/30 rounded-lg px-3 py-2">
+                  {cameraError}
+                </p>
+              )}
             </div>
-
-            {liveStream ? (
-              <div className="overflow-hidden rounded-xl border border-white/15 bg-black aspect-video max-h-72 w-full">
-                <video
-                  ref={composerVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            ) : (
-              <div className="rounded-xl border border-dashed border-white/20 bg-white/5 p-5 text-center text-xs text-slate-300">
-                Clique em <strong>Ligar Câmera</strong> para visualizar sua transmissão ao vivo antes de publicar no feed.
-              </div>
-            )}
-
-            {cameraError && (
-              <p className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/30 rounded-lg px-3 py-2">
-                {cameraError}
-              </p>
-            )}
 
             <input
               type="text"
@@ -721,10 +1538,17 @@ export default function SocialFeedCard({
 
         <div className="flex items-center justify-between gap-2 pt-1">
           <span className="text-xs text-slate-600">
-            Postando como{' '}
-            <strong className="text-slate-900">
-              {userName.trim() || 'Atleta Mavitai'}
-            </strong>
+            {isAuthenticated ? (
+              <>
+                Postando como{' '}
+                <strong className="text-slate-900">{currentUser}</strong>
+                {userProfile?.username ? ` (@${userProfile.username})` : ''}
+              </>
+            ) : (
+              <span className="text-amber-800 font-semibold">
+                Login necessário para publicar
+              </span>
+            )}
           </span>
 
           <button
@@ -767,16 +1591,24 @@ export default function SocialFeedCard({
 
       {visiblePosts.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/60 p-8 text-center text-xs text-slate-600">
-          Nenhuma publicação neste filtro ainda. Crie uma postagem, vídeo curto ou live acima para começar.
+          Nenhuma publicação neste filtro ainda. Crie uma comunidade ou postagem acima para começar.
         </div>
       ) : (
         <div className="space-y-4">
           {visiblePosts.map((post) => {
             const isCommentsOpen = openCommentsPostId === post.id;
             const isLikesOpen = openLikesPostId === post.id;
+            const isShareOpen = openSharePostId === post.id;
             const likedByList = Array.isArray(post.likedBy) ? post.likedBy : [];
             const canDelete =
-              userName.trim().length > 0 && post.author === userName.trim();
+              isAuthenticated &&
+              userName.trim().length > 0 &&
+              post.author === userName.trim();
+            const isFollowingAuthor = following.includes(post.author);
+            const resolvedAuthorAvatar =
+              post.author === currentUser
+                ? userAvatar || post.authorAvatar
+                : post.authorAvatar;
 
             return (
               <article
@@ -785,17 +1617,53 @@ export default function SocialFeedCard({
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <div className="w-9 h-9 rounded-full bg-emerald-600/15 border border-emerald-500/30 text-emerald-800 font-black text-xs flex items-center justify-center">
-                      {post.author.slice(0, 2).toUpperCase()}
-                    </div>
+                    {resolvedAuthorAvatar ? (
+                      <img
+                        src={resolvedAuthorAvatar}
+                        alt={post.author}
+                        className="w-9 h-9 rounded-full object-cover border border-emerald-500/30"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-full bg-emerald-600/15 border border-emerald-500/30 text-emerald-800 font-black text-xs flex items-center justify-center">
+                        {post.author.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-bold text-slate-900">
                           {post.author}
                         </span>
+                        {isAuthenticated && post.author !== currentUser && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFollow(post.author)}
+                            className={`inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full transition cursor-pointer ${
+                              isFollowingAuthor
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                            }`}
+                          >
+                            {isFollowingAuthor ? (
+                              <>
+                                <UserCheck className="w-3 h-3" />
+                                <span>Seguindo</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserPlus className="w-3 h-3" />
+                                <span>Seguir</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                         <span className="text-[11px] font-bold bg-slate-100 text-slate-700 px-2 py-0.5 rounded-full">
                           {post.category}
                         </span>
+                        {post.communityName && (
+                          <span className="text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-full">
+                            {post.communityName}
+                          </span>
+                        )}
                         {post.mediaType === 'short_video' && (
                           <span className="text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-full">
                             Vídeo Curto
@@ -832,9 +1700,9 @@ export default function SocialFeedCard({
                 </div>
 
                 {post.mediaType === 'live' && (
-                  <div className="rounded-xl border border-rose-500/30 bg-gradient-to-br from-slate-950 via-[#10192d] to-rose-950/60 text-white p-5 space-y-3">
+                  <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-400">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-600">
                         <span
                           className={`h-2.5 w-2.5 rounded-full ${
                             post.isLiveEnded
@@ -850,17 +1718,21 @@ export default function SocialFeedCard({
                       <button
                         type="button"
                         onClick={() => handleToggleLiveStatus(post.id)}
-                        className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white/10 hover:bg-white/20 text-white border border-white/20 transition cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white transition cursor-pointer"
                       >
                         {post.isLiveEnded ? 'Reabrir Live' : 'Encerrar Live'}
                       </button>
                     </div>
 
-                    <LiveCameraPreview
+                    <LiveRoomBox
                       stream={liveStream}
                       isLiveEnded={post.isLiveEnded}
                       title={post.liveTitle || `Live de ${post.category}`}
+                      gifts={post.gifts || []}
                       onToggleCamera={handleStartCamera}
+                      onSendGift={(giftLabel, costMv) =>
+                        handleSendLiveGift(post.id, giftLabel, costMv)
+                      }
                     />
                   </div>
                 )}
@@ -898,12 +1770,13 @@ export default function SocialFeedCard({
                   </div>
                 )}
 
-                <div className="flex items-center gap-4 pt-2 border-t border-slate-100 text-xs flex-wrap">
-                  <div className="inline-flex items-center gap-1.5">
+                <div className="flex items-center gap-3 pt-2 border-t border-slate-100 text-xs flex-wrap">
+                  <div className="inline-flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => handleToggleLike(post.id)}
-                      className={`inline-flex items-center gap-1.5 font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer ${
+                      aria-label="Curtir publicação"
+                      className={`inline-flex items-center justify-center p-1.5 rounded-lg transition cursor-pointer ${
                         post.likedByMe
                           ? 'bg-rose-50 text-rose-600 border border-rose-200'
                           : 'text-slate-700 hover:bg-slate-100'
@@ -914,7 +1787,6 @@ export default function SocialFeedCard({
                           post.likedByMe ? 'fill-rose-600 text-rose-600' : ''
                         }`}
                       />
-                      <span>{post.likes} Curtidas</span>
                     </button>
 
                     <button
@@ -922,9 +1794,9 @@ export default function SocialFeedCard({
                       onClick={() =>
                         setOpenLikesPostId(isLikesOpen ? null : post.id)
                       }
-                      className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline-offset-2 hover:underline px-1.5 py-1 rounded cursor-pointer"
+                      className="font-bold text-slate-700 hover:text-slate-950 px-1.5 py-1 rounded-lg hover:bg-slate-100 transition cursor-pointer"
                     >
-                      {isLikesOpen ? 'Ocultar quem curtiu' : 'Quem curtiu'}
+                      {post.likes} {post.likes === 1 ? 'Curtida' : 'Curtidas'}
                     </button>
                   </div>
 
@@ -938,23 +1810,117 @@ export default function SocialFeedCard({
                     <MessageCircle className="w-4 h-4 text-emerald-600" />
                     <span>{post.comments.length} Comentários</span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenSharePostId(isShareOpen ? null : post.id)
+                    }
+                    className="inline-flex items-center gap-1.5 font-bold text-slate-700 hover:bg-slate-100 px-2.5 py-1.5 rounded-lg transition cursor-pointer"
+                  >
+                    <Share2 className="w-4 h-4 text-slate-600" />
+                    <span>Compartilhar</span>
+                  </button>
                 </div>
 
+                {isShareOpen && (
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2.5 text-xs flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-slate-700">
+                      Compartilhar em:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleShareTarget(post, 'instagram')}
+                      className="px-2.5 py-1 rounded-lg bg-pink-50 text-pink-700 border border-pink-200 font-bold hover:bg-pink-100 transition cursor-pointer inline-flex items-center gap-1"
+                    >
+                      {copiedPostId === post.id ? (
+                        <>
+                          <Check className="w-3 h-3" />
+                          <span>Instagram (copiado)</span>
+                        </>
+                      ) : (
+                        <span>Instagram</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShareTarget(post, 'facebook')}
+                      className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 font-bold hover:bg-blue-100 transition cursor-pointer"
+                    >
+                      Facebook
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShareTarget(post, 'x')}
+                      className="px-2.5 py-1 rounded-lg bg-slate-200 text-slate-900 font-bold hover:bg-slate-300 transition cursor-pointer"
+                    >
+                      X
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShareTarget(post, 'whatsapp')}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold hover:bg-emerald-100 transition cursor-pointer"
+                    >
+                      WhatsApp
+                    </button>
+                  </div>
+                )}
+
                 {isLikesOpen && (
-                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-xs space-y-1">
-                    <p className="font-bold text-slate-700">
-                      Curtido por ({likedByList.length}):
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2.5 text-xs space-y-2">
+                    <p className="font-bold text-slate-800">
+                      Curtidas ({likedByList.length})
                     </p>
                     {likedByList.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {likedByList.map((person) => (
-                          <span
-                            key={person}
-                            className="inline-flex items-center bg-white border border-slate-200 text-slate-800 font-semibold px-2 py-0.5 rounded-full text-[11px]"
-                          >
-                            {person}
-                          </span>
-                        ))}
+                      <div className="space-y-1.5">
+                        {likedByList.map((person) => {
+                          const isFollowed =
+                            following.includes(person) || person === currentUser;
+                          const personAvatar =
+                            person === currentUser ? userAvatar : undefined;
+                          return (
+                            <div
+                              key={person}
+                              className="flex items-center justify-between gap-2 bg-white border border-slate-200/80 rounded-xl px-2.5 py-1.5"
+                            >
+                              <div className="flex items-center gap-2">
+                                {isFollowed && (
+                                  <span
+                                    title="Perfil que você segue"
+                                    className="w-6 h-6 rounded-full bg-gradient-to-tr from-amber-500 via-rose-500 to-fuchsia-600 p-[1.5px] inline-flex items-center justify-center shrink-0 overflow-hidden"
+                                  >
+                                    {personAvatar ? (
+                                      <img
+                                        src={personAvatar}
+                                        alt={person}
+                                        className="w-full h-full rounded-full object-cover"
+                                      />
+                                    ) : (
+                                      <span className="w-full h-full rounded-full bg-white text-slate-900 font-black text-[9px] flex items-center justify-center">
+                                        {person.slice(0, 2).toUpperCase()}
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                <span className="font-semibold text-slate-900">
+                                  {person}
+                                </span>
+                              </div>
+
+                              {isAuthenticated && person !== currentUser && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleFollow(person)}
+                                  className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer"
+                                >
+                                  {following.includes(person)
+                                    ? 'Seguindo'
+                                    : 'Seguir'}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : (
                       <p className="text-slate-500 text-[11px]">
