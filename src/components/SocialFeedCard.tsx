@@ -2,10 +2,13 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
+  BellOff,
   Cake,
   Camera,
   CameraOff,
   Check,
+  Film,
   Gift,
   Heart,
   Lock,
@@ -14,6 +17,7 @@ import {
   Minimize2,
   PlusCircle,
   Radio,
+  Search,
   Send,
   Share2,
   Sparkles,
@@ -76,6 +80,23 @@ interface CommunityItem {
   createdBy: string;
 }
 
+interface SuggestedMember {
+  name: string;
+  username?: string;
+  avatar?: string;
+  badge: string;
+  postsCount: number;
+}
+
+interface FeedNotificationItem {
+  id: string;
+  type: 'following_post' | 'platform_update';
+  title: string;
+  detail: string;
+  createdAt: string;
+  read: boolean;
+}
+
 interface SocialFeedCardProps {
   userName: string;
   userAvatar?: string;
@@ -88,6 +109,17 @@ interface SocialFeedCardProps {
 const FEED_STORAGE_KEY = 'mavitai_social_feed_posts';
 const FOLLOWING_STORAGE_KEY = 'mavitai_social_following_v1';
 const COMMUNITIES_STORAGE_KEY = 'mavitai_social_communities_v1';
+const NOTIF_PREFS_STORAGE_KEY = 'mavitai_social_notif_prefs_v1';
+const NOTIF_ITEMS_STORAGE_KEY = 'mavitai_social_notif_items_v1';
+
+const PLATFORM_UPDATES: Array<{ id: string; title: string; detail: string }> = [
+  {
+    id: 'upd-feed-reels-2026',
+    title: 'Feed, Comunidades e Reels conectados',
+    detail:
+      'Agora você pode buscar atletas por nome ou @username, seguir perfis, receber avisos de publicações e abrir vídeos curtos no modo Reels.',
+  },
+];
 
 const LIVE_GIFTS = [
   { id: 'energia', label: '⚡ Raio de Energia', cost: 10 },
@@ -116,6 +148,17 @@ function isExamplePost(post: SocialPost): boolean {
   return false;
 }
 
+function buildProfileSlug(name: string, username?: string): string {
+  const base = (username || name || 'atleta')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  return base || 'atleta_mavitai';
+}
+
 function isBirthdayToday(isoDate?: string): boolean {
   if (!isoDate) return false;
   const parts = isoDate.split('-');
@@ -126,7 +169,10 @@ function isBirthdayToday(isoDate?: string): boolean {
   return now.getMonth() + 1 === month && now.getDate() === day;
 }
 
-function mapDbRowToPost(row: Record<string, unknown>, currentUser: string): SocialPost {
+function mapDbRowToPost(
+  row: Record<string, unknown>,
+  currentUser: string
+): SocialPost {
   const likedByList = Array.isArray(row.liked_by)
     ? (row.liked_by as string[]).filter(Boolean)
     : [];
@@ -136,14 +182,18 @@ function mapDbRowToPost(row: Record<string, unknown>, currentUser: string): Soci
   const giftsList = Array.isArray(row.gifts)
     ? (row.gifts as LiveGiftEntry[])
     : [];
-  const rawLikes = typeof row.likes_count === 'number' ? row.likes_count : likedByList.length;
+  const rawLikes =
+    typeof row.likes_count === 'number' ? row.likes_count : likedByList.length;
 
   return {
     id: String(row.id || `post-${Date.now()}`),
     author: String(row.author || 'Atleta Mavitai'),
-    authorAvatar: typeof row.author_avatar === 'string' ? row.author_avatar : undefined,
-    communityId: typeof row.community_id === 'string' ? row.community_id : undefined,
-    communityName: typeof row.community_name === 'string' ? row.community_name : undefined,
+    authorAvatar:
+      typeof row.author_avatar === 'string' ? row.author_avatar : undefined,
+    communityId:
+      typeof row.community_id === 'string' ? row.community_id : undefined,
+    communityName:
+      typeof row.community_name === 'string' ? row.community_name : undefined,
     category:
       row.category === 'Nutrição' || row.category === 'Conquista'
         ? row.category
@@ -156,9 +206,11 @@ function mapDbRowToPost(row: Record<string, unknown>, currentUser: string): Soci
     imageUrl: typeof row.image_url === 'string' ? row.image_url : undefined,
     videoUrl: typeof row.video_url === 'string' ? row.video_url : undefined,
     videoError: false,
-    liveTitle: typeof row.live_title === 'string' ? row.live_title : undefined,
+    liveTitle:
+      typeof row.live_title === 'string' ? row.live_title : undefined,
     isLiveEnded: Boolean(row.is_live_ended),
-    liveStartedAt: typeof row.live_started_at === 'string' ? row.live_started_at : undefined,
+    liveStartedAt:
+      typeof row.live_started_at === 'string' ? row.live_started_at : undefined,
     liveStartedTimestamp:
       typeof row.live_started_timestamp === 'number'
         ? row.live_started_timestamp
@@ -379,9 +431,31 @@ export default function SocialFeedCard({
   const [posts, setPosts] = useState<SocialPost[]>([]);
   const [following, setFollowing] = useState<string[]>([]);
   const [communities, setCommunities] = useState<CommunityItem[]>([]);
+  const [directoryProfiles, setDirectoryProfiles] = useState<
+    Array<{ name: string; username?: string; avatar?: string; badge: string }>
+  >([]);
   const [selectedCommunityId, setSelectedCommunityId] = useState<string>('all');
   const [hydrated, setHydrated] = useState<boolean>(false);
   const [feedFilter, setFeedFilter] = useState<'all' | PostMediaType>('all');
+
+  // Busca de pessoas e sugestões para seguir
+  const [peopleSearch, setPeopleSearch] = useState<string>('');
+  const [remoteSearchResults, setRemoteSearchResults] = useState<SuggestedMember[]>([]);
+  const [isSearchingPeople, setIsSearchingPeople] = useState<boolean>(false);
+
+  // Notificações autorizadas (seguidos + atualizações da plataforma)
+  const [browserPermission, setBrowserPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >('default');
+  const [notifyFollowingPosts, setNotifyFollowingPosts] =
+    useState<boolean>(true);
+  const [notifyPlatformUpdates, setNotifyPlatformUpdates] =
+    useState<boolean>(true);
+  const [notifications, setNotifications] = useState<FeedNotificationItem[]>([]);
+  const [showNotificationsPanel, setShowNotificationsPanel] =
+    useState<boolean>(false);
+  const seenPostIdsRef = useRef<Set<string>>(new Set());
+  const initialPostsLoadedRef = useRef<boolean>(false);
 
   const [showCreateCommunity, setShowCreateCommunity] = useState<boolean>(false);
   const [newCommunityName, setNewCommunityName] = useState<string>('');
@@ -436,88 +510,340 @@ export default function SocialFeedCard({
     await sb.from('posts').upsert(mapPostToDbRow(post));
   };
 
+  // Registra e mantém atualizado o perfil do usuário na tabela profiles do Supabase
+  useEffect(() => {
+    if (!isAuthenticated || !userName.trim()) return;
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    const cleanName = userName.trim();
+    const slug = buildProfileSlug(cleanName, userProfile?.username);
+    const rawGoals = (userProfile as { goals?: unknown } | undefined)?.goals;
+const goalText =
+  Array.isArray(rawGoals) && rawGoals.length > 0
+    ? String(rawGoals[0])
+    : typeof rawGoals === 'string' && rawGoals.trim()
+      ? rawGoals.trim()
+      : 'Atleta Mavitai';
+
+sb.from('profiles')
+  .upsert({
+    id: slug,
+    full_name: cleanName,
+    username: userProfile?.username || slug,
+    avatar_url: userAvatar || null,
+    goal: goalText,
+    updated_at: new Date().toISOString(),
+  })
+  .then(() => {});
+}, [isAuthenticated, userName, userAvatar, userProfile?.username, userProfile?.goals]);
+
+  const triggerSystemNotification = (title: string, body: string) => {
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted'
+    ) {
+      return;
+    }
+    try {
+      new Notification(title, { body });
+    } catch {}
+  };
+
+  const pushFeedNotification = (
+    item: Omit<FeedNotificationItem, 'id' | 'createdAt' | 'read'>,
+    fireBrowserAlert: boolean
+  ) => {
+    const created: FeedNotificationItem = {
+      ...item,
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      createdAt: 'Agora',
+      read: false,
+    };
+    setNotifications((prev) => [created, ...prev].slice(0, 30));
+    if (fireBrowserAlert) {
+      triggerSystemNotification(created.title, created.detail);
+    }
+  };
+
+  const handleRequestNotificationPermission = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setBrowserPermission('unsupported');
+      setFeedback(
+        'Seu navegador não suporta notificações nativas; você ainda verá os avisos no sino da Mavitai.'
+      );
+      return;
+    }
+
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserPermission(perm);
+      if (perm === 'granted') {
+        setNotifyFollowingPosts(true);
+        setNotifyPlatformUpdates(true);
+        pushFeedNotification(
+          {
+            type: 'platform_update',
+            title: 'Notificações ativadas na Mavitai',
+            detail:
+              'Você será avisado quando quem você segue publicar ou quando houver novidades na plataforma.',
+          },
+          true
+        );
+        setFeedback('Notificações autorizadas com sucesso!');
+      } else if (perm === 'denied') {
+        setFeedback(
+          'Permissão bloqueada no navegador. Você pode reativar nas configurações do site no navegador.'
+        );
+      } else {
+        setFeedback('Permissão de notificação não confirmada.');
+      }
+    } catch {
+      setFeedback('Não foi possível solicitar permissão de notificação.');
+    }
+  };
+
+  const handleOpenInReels = (post: SocialPost) => {
+    if (!post.videoUrl) return;
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem('mavitai_selected_reel_post_id', post.id);
+      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('mavitai:open-reels', {
+          detail: {
+            postId: post.id,
+            videoUrl: post.videoUrl,
+            author: post.author,
+            content: post.content,
+          },
+        })
+      );
+    }
+    setFeedback(
+      `Vídeo de ${post.author} enviado para o modo Reels. Se o player ainda não abrir, confira o ShortsFeed.`
+    );
+  };
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setBrowserPermission(Notification.permission);
+    } else {
+      setBrowserPermission('unsupported');
+    }
+
+    try {
+      const savedPrefs = localStorage.getItem(NOTIF_PREFS_STORAGE_KEY);
+      if (savedPrefs) {
+        const parsed = JSON.parse(savedPrefs);
+        if (typeof parsed.notifyFollowingPosts === 'boolean') {
+          setNotifyFollowingPosts(parsed.notifyFollowingPosts);
+        }
+        if (typeof parsed.notifyPlatformUpdates === 'boolean') {
+          setNotifyPlatformUpdates(parsed.notifyPlatformUpdates);
+        }
+      }
+
+      const savedNotifs = localStorage.getItem(NOTIF_ITEMS_STORAGE_KEY);
+      if (savedNotifs) {
+        const parsedNotifs = JSON.parse(savedNotifs);
+        if (Array.isArray(parsedNotifs)) {
+          setNotifications(parsedNotifs);
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        NOTIF_PREFS_STORAGE_KEY,
+        JSON.stringify({
+          notifyFollowingPosts,
+          notifyPlatformUpdates,
+        })
+      );
+    } catch {}
+  }, [notifyFollowingPosts, notifyPlatformUpdates]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        NOTIF_ITEMS_STORAGE_KEY,
+        JSON.stringify(notifications.slice(0, 30))
+      );
+    } catch {}
+  }, [notifications]);
+
+  // Garante aviso de atualização da plataforma quando autorizado
+  useEffect(() => {
+    if (!hydrated || !notifyPlatformUpdates) return;
+    setNotifications((prev) => {
+      const existingIds = new Set(prev.map((n) => n.id));
+      const additions: FeedNotificationItem[] = [];
+      for (const upd of PLATFORM_UPDATES) {
+        const notifId = `plat-${upd.id}`;
+        if (!existingIds.has(notifId)) {
+          additions.push({
+            id: notifId,
+            type: 'platform_update',
+            title: upd.title,
+            detail: upd.detail,
+            createdAt: 'Novidade',
+            read: false,
+          });
+        }
+      }
+      return additions.length > 0 ? [...additions, ...prev].slice(0, 30) : prev;
+    });
+  }, [hydrated, notifyPlatformUpdates]);
+
+  // Dispara notificação quando alguém que o usuário segue faz uma nova publicação
+  useEffect(() => {
+    if (!hydrated) return;
+    if (!initialPostsLoadedRef.current) {
+      posts.forEach((p) => seenPostIdsRef.current.add(p.id));
+      initialPostsLoadedRef.current = true;
+      return;
+    }
+
+    for (const post of posts) {
+      if (seenPostIdsRef.current.has(post.id)) continue;
+      seenPostIdsRef.current.add(post.id);
+
+      if (
+        notifyFollowingPosts &&
+        post.author !== currentUser &&
+        following.includes(post.author)
+      ) {
+        pushFeedNotification(
+          {
+            type: 'following_post',
+            title: `Novo post de ${post.author}`,
+            detail: post.content,
+          },
+          browserPermission === 'granted'
+        );
+      }
+    }
+  }, [
+    posts,
+    hydrated,
+    following,
+    currentUser,
+    notifyFollowingPosts,
+    browserPermission,
+  ]);
+
   useEffect(() => {
     let active = true;
 
-    const loadInitialData = async () => {
+    const fetchRemoteData = async (isInitial = false) => {
       let localPosts: SocialPost[] = [];
       let localCommunities: CommunityItem[] = [];
 
-      try {
-        const saved = localStorage.getItem(FEED_STORAGE_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            localPosts = parsed
-              .filter((p: SocialPost) => p && !isExamplePost(p))
-              .map((p: SocialPost) => {
-                const likedByList = Array.isArray(p.likedBy)
-                  ? p.likedBy.filter(Boolean)
-                  : [];
-                const count =
-                  typeof p.likes === 'number' ? p.likes : likedByList.length;
-                return {
-                  ...p,
-                  likedBy: likedByList,
-                  likedByMe: likedByList.includes(currentUser),
-                  likes: Math.max(count, likedByList.length),
-                  comments: Array.isArray(p.comments) ? p.comments : [],
-                  gifts: Array.isArray(p.gifts) ? p.gifts : [],
-                  videoUrl:
-                    p.videoUrl && p.videoUrl.startsWith('blob:')
-                      ? undefined
-                      : p.videoUrl,
-                };
-              });
+      if (isInitial) {
+        try {
+          const saved = localStorage.getItem(FEED_STORAGE_KEY);
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed)) {
+              localPosts = parsed
+                .filter((p: SocialPost) => p && !isExamplePost(p))
+                .map((p: SocialPost) => {
+                  const likedByList = Array.isArray(p.likedBy)
+                    ? p.likedBy.filter(Boolean)
+                    : [];
+                  const count =
+                    typeof p.likes === 'number' ? p.likes : likedByList.length;
+                  return {
+                    ...p,
+                    likedBy: likedByList,
+                    likedByMe: likedByList.includes(currentUser),
+                    likes: Math.max(count, likedByList.length),
+                    comments: Array.isArray(p.comments) ? p.comments : [],
+                    gifts: Array.isArray(p.gifts) ? p.gifts : [],
+                    videoUrl:
+                      p.videoUrl && p.videoUrl.startsWith('blob:')
+                        ? undefined
+                        : p.videoUrl,
+                  };
+                });
+            }
           }
-        }
 
-        const savedFollowing = localStorage.getItem(FOLLOWING_STORAGE_KEY);
-        if (savedFollowing) {
-          const parsedFollowing = JSON.parse(savedFollowing);
-          if (Array.isArray(parsedFollowing) && active) {
-            setFollowing(
-              parsedFollowing.filter((x): x is string => typeof x === 'string')
-            );
+          const savedFollowing = localStorage.getItem(FOLLOWING_STORAGE_KEY);
+          if (savedFollowing) {
+            const parsedFollowing = JSON.parse(savedFollowing);
+            if (Array.isArray(parsedFollowing) && active) {
+              setFollowing(
+                parsedFollowing.filter((x): x is string => typeof x === 'string')
+              );
+            }
           }
-        }
 
-        const savedCommunities = localStorage.getItem(COMMUNITIES_STORAGE_KEY);
-        if (savedCommunities) {
-          const parsedCommunities = JSON.parse(savedCommunities);
-          if (Array.isArray(parsedCommunities)) {
-            localCommunities = parsedCommunities;
+          const savedCommunities = localStorage.getItem(COMMUNITIES_STORAGE_KEY);
+          if (savedCommunities) {
+            const parsedCommunities = JSON.parse(savedCommunities);
+            if (Array.isArray(parsedCommunities)) {
+              localCommunities = parsedCommunities;
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
 
       const sb = getSupabaseClient();
       if (sb) {
-        const [{ data: dbPosts }, { data: dbCommunities }] = await Promise.all([
-          sb
-            .from('posts')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(100),
-          sb
-            .from('communities')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(100),
-        ]);
+        const [{ data: dbPosts }, { data: dbCommunities }, { data: dbProfiles }] =
+          await Promise.all([
+            sb
+              .from('posts')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(100),
+            sb
+              .from('communities')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(100),
+            sb
+              .from('profiles')
+              .select('*')
+              .order('updated_at', { ascending: false })
+              .limit(150),
+          ]);
 
-        if (active && Array.isArray(dbPosts) && dbPosts.length > 0) {
+        if (active && Array.isArray(dbPosts)) {
           const mapped = dbPosts
-            .map((row) => mapDbRowToPost(row as Record<string, unknown>, currentUser))
+            .map((row) =>
+              mapDbRowToPost(row as Record<string, unknown>, currentUser)
+            )
             .filter((p) => !isExamplePost(p));
-          const byId = new Map<string, SocialPost>();
-          for (const item of [...mapped, ...localPosts]) {
-            if (!byId.has(item.id)) byId.set(item.id, item);
+
+          if (isInitial) {
+            const byId = new Map<string, SocialPost>();
+            for (const item of [...mapped, ...localPosts]) {
+              if (!byId.has(item.id)) byId.set(item.id, item);
+            }
+            localPosts = Array.from(byId.values());
+          } else {
+            setPosts((prev) => {
+              const byId = new Map<string, SocialPost>();
+              for (const item of mapped) {
+                byId.set(item.id, item);
+              }
+              for (const prevItem of prev) {
+                if (!byId.has(prevItem.id)) {
+                  byId.set(prevItem.id, prevItem);
+                }
+              }
+              return Array.from(byId.values());
+            });
           }
-          localPosts = Array.from(byId.values());
         }
 
-        if (active && Array.isArray(dbCommunities) && dbCommunities.length > 0) {
+        if (active && Array.isArray(dbCommunities)) {
           const mappedComms: CommunityItem[] = dbCommunities.map((c) => ({
             id: String(c.id),
             name: String(c.name || ''),
@@ -531,23 +857,99 @@ export default function SocialFeedCard({
             members: Array.isArray(c.members) ? (c.members as string[]) : [],
             createdBy: String(c.created_by || ''),
           }));
-          const commMap = new Map<string, CommunityItem>();
-          for (const item of [...mappedComms, ...localCommunities]) {
-            if (!commMap.has(item.id)) commMap.set(item.id, item);
+
+          if (isInitial) {
+            const commMap = new Map<string, CommunityItem>();
+            for (const item of [...mappedComms, ...localCommunities]) {
+              if (!commMap.has(item.id)) commMap.set(item.id, item);
+            }
+            localCommunities = Array.from(commMap.values());
+          } else {
+            setCommunities(mappedComms);
           }
-          localCommunities = Array.from(commMap.values());
+        }
+
+        if (active && Array.isArray(dbProfiles)) {
+          const parsedProfiles: Array<{
+            name: string;
+            username?: string;
+            avatar?: string;
+            badge: string;
+          }> = [];
+
+          for (const row of dbProfiles) {
+            const r = row as Record<string, unknown>;
+            const displayName = String(
+              r.full_name || r.name || r.username || ''
+            ).trim();
+            if (!displayName) continue;
+            parsedProfiles.push({
+              name: displayName,
+              username:
+                typeof r.username === 'string' && r.username.trim()
+                  ? r.username.trim()
+                  : undefined,
+              avatar:
+                typeof r.avatar_url === 'string'
+                  ? r.avatar_url
+                  : typeof r.avatar === 'string'
+                    ? r.avatar
+                    : undefined,
+              badge: String(r.goal || r.category || 'Atleta Mavitai'),
+            });
+          }
+          setDirectoryProfiles(parsedProfiles);
         }
       }
 
       if (!active) return;
-      setPosts(localPosts);
-      setCommunities(localCommunities);
-      setHydrated(true);
+      if (isInitial) {
+        setPosts(localPosts);
+        setCommunities(localCommunities);
+        setHydrated(true);
+      }
     };
 
-    loadInitialData();
+    fetchRemoteData(true);
+
+    const sb = getSupabaseClient();
+    const channel = sb
+      ? sb
+          .channel('mavitai-social-live-sync')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'posts' },
+            () => {
+              fetchRemoteData(false);
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'profiles' },
+            () => {
+              fetchRemoteData(false);
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'communities' },
+            () => {
+              fetchRemoteData(false);
+            }
+          )
+          .subscribe()
+      : null;
+
+    const interval = setInterval(() => {
+      fetchRemoteData(false);
+    }, 12000);
+
     return () => {
       active = false;
+      clearInterval(interval);
+      if (sb && channel) {
+        sb.removeChannel(channel);
+      }
     };
   }, [currentUser]);
 
@@ -571,6 +973,77 @@ export default function SocialFeedCard({
       );
     } catch {}
   }, [hydrated, posts, following, communities]);
+
+  // Consulta direta no Supabase por nome, @username ou email ao digitar
+  useEffect(() => {
+    const term = peopleSearch.trim().replace(/^@/, '');
+    if (!term) {
+      setRemoteSearchResults([]);
+      setIsSearchingPeople(false);
+      return;
+    }
+
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    let cancelled = false;
+    setIsSearchingPeople(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const safeTerm = term.replace(/[%_,]/g, '');
+        const { data } = await sb
+          .from('profiles')
+          .select('*')
+          .or(
+            `full_name.ilike.%${safeTerm}%,username.ilike.%${safeTerm}%,email.ilike.%${safeTerm}%`
+          )
+          .limit(30);
+
+        if (cancelled) return;
+
+        const mapped: SuggestedMember[] = [];
+        if (Array.isArray(data)) {
+          for (const row of data) {
+            const r = row as Record<string, unknown>;
+            const name = String(r.full_name || r.username || '').trim();
+            if (!name) continue;
+            const username: string | undefined =
+              typeof r.username === 'string' && r.username.trim()
+                ? r.username.trim()
+                : undefined;
+
+            const isSelf =
+              name.toLowerCase() === currentUser.toLowerCase() ||
+              (Boolean(username) &&
+                Boolean(userProfile?.username) &&
+                username!.toLowerCase() ===
+                  userProfile!.username!.toLowerCase());
+
+            if (isSelf) continue;
+
+            mapped.push({
+              name,
+              username,
+              avatar:
+                typeof r.avatar_url === 'string' ? r.avatar_url : undefined,
+              badge: String(r.goal || 'Atleta Mavitai'),
+              postsCount: 0,
+            });
+          }
+        }
+
+        setRemoteSearchResults(mapped);
+      } finally {
+        if (!cancelled) setIsSearchingPeople(false);
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [peopleSearch, currentUser, userProfile?.username]);
 
   useEffect(() => {
     const el = composerVideoRef.current;
@@ -693,7 +1166,7 @@ export default function SocialFeedCard({
   const handleToggleFollow = (targetName: string) => {
     if (!ensureAuth('seguir membros da comunidade')) return;
     const clean = targetName.trim();
-    if (!clean) return;
+    if (!clean || clean === currentUser) return;
     setFollowing((prev) =>
       prev.includes(clean)
         ? prev.filter((item) => item !== clean)
@@ -867,6 +1340,7 @@ export default function SocialFeedCard({
       createdAt: mediaType === 'live' ? `Ao vivo desde ${nowTime}` : 'Agora',
     };
 
+    seenPostIdsRef.current.add(createdPost.id);
     setPosts((prev) => [createdPost, ...prev]);
     setNewContent('');
     setImagePreview(undefined);
@@ -1090,6 +1564,110 @@ export default function SocialFeedCard({
     window.open('https://www.instagram.com/', '_blank', 'noopener,noreferrer');
   };
 
+  // Monta lista de perfis a partir de profiles (Supabase), posts, comunidades e curtidas
+  const discoveredMembers: SuggestedMember[] = (() => {
+    const map = new Map<string, SuggestedMember>();
+
+    const register = (
+      rawName: string,
+      avatar?: string,
+      badge?: string,
+      incrementPost = false,
+      username?: string
+    ) => {
+      const clean = (rawName || '').trim();
+      if (
+        !clean ||
+        clean === currentUser ||
+        isExamplePost({
+          id: '',
+          author: clean,
+          category: 'Treino',
+          mediaType: 'text_photo',
+          content: '',
+          likes: 0,
+          likedBy: [],
+          likedByMe: false,
+          comments: [],
+          createdAt: '',
+        })
+      ) {
+        return;
+      }
+
+      const existing = map.get(clean);
+      if (existing) {
+        map.set(clean, {
+          name: existing.name,
+          username: existing.username || username,
+          avatar: existing.avatar || avatar,
+          badge: existing.badge || badge || 'Atleta Mavitai',
+          postsCount: existing.postsCount + (incrementPost ? 1 : 0),
+        });
+      } else {
+        map.set(clean, {
+          name: clean,
+          username,
+          avatar,
+          badge: badge || 'Atleta Mavitai',
+          postsCount: incrementPost ? 1 : 0,
+        });
+      }
+    };
+
+    for (const prof of directoryProfiles) {
+      register(prof.name, prof.avatar, prof.badge, false, prof.username);
+    }
+
+    for (const p of posts) {
+      register(p.author, p.authorAvatar, p.category, true);
+      for (const liker of p.likedBy || []) {
+        register(liker, undefined, 'Membro ativo');
+      }
+      for (const c of p.comments || []) {
+        register(c.author, undefined, 'Comentarista');
+      }
+    }
+
+    for (const comm of communities) {
+      for (const member of comm.members || []) {
+        register(member, undefined, `Comunidade ${comm.name}`);
+      }
+    }
+
+    for (const followed of following) {
+      register(followed, undefined, 'Seguindo');
+    }
+
+    return Array.from(map.values());
+  })();
+
+  const normalizedSearch = peopleSearch.trim().toLowerCase().replace(/^@/, '');
+  const matchingPeople: SuggestedMember[] = (() => {
+    if (!normalizedSearch) {
+      return discoveredMembers
+        .filter((m) => !following.includes(m.name))
+        .slice(0, 6);
+    }
+
+    const merged = new Map<string, SuggestedMember>();
+    for (const item of remoteSearchResults) {
+      merged.set(item.name.toLowerCase(), item);
+    }
+    for (const m of discoveredMembers) {
+      const matches =
+        m.name.toLowerCase().includes(normalizedSearch) ||
+        (m.username || '').toLowerCase().includes(normalizedSearch) ||
+        m.badge.toLowerCase().includes(normalizedSearch);
+      if (matches && !merged.has(m.name.toLowerCase())) {
+        merged.set(m.name.toLowerCase(), m);
+      }
+    }
+    return Array.from(merged.values());
+  })();
+
+  const unreadNotificationsCount = notifications.filter((n) => !n.read).length;
+
   const visiblePosts = posts.filter((p) => {
     const matchesMedia = feedFilter === 'all' || p.mediaType === feedFilter;
     const matchesCommunity =
@@ -1104,21 +1682,124 @@ export default function SocialFeedCard({
 
   return (
     <section className="max-w-6xl mx-auto my-10 bg-white rounded-2xl p-6 border border-slate-200 space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
         <div>
           <h2 className="text-2xl font-bold flex items-center gap-2 text-slate-900">
             <Users className="w-6 h-6 text-emerald-600" />
             Feed e Comunidades Mavitai
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Crie comunidades, publique fotos, vídeos curtos e lives, curta, comente, envie presentes e compartilhe.
+            Encontre pessoas, siga perfis, receba notificações autorizadas, publique fotos, vídeos curtos e lives.
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 text-xs font-bold bg-emerald-600/15 text-emerald-700 border border-emerald-500/30 px-3 py-1 rounded-full self-start sm:self-auto">
-          <Sparkles className="w-3.5 h-3.5" />
-          Post 1 MV • Foto 2 MV • Vídeo 4 MV • Live até 200 MV
-        </span>
+
+        <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => {
+              setShowNotificationsPanel((prev) => !prev);
+              setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+            }}
+            className="relative inline-flex items-center gap-1.5 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 px-3 py-1.5 rounded-full transition cursor-pointer"
+          >
+            <Bell className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Notificações</span>
+            {unreadNotificationsCount > 0 && (
+              <span className="ml-0.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-black">
+                {unreadNotificationsCount}
+              </span>
+            )}
+          </button>
+
+          <span className="inline-flex items-center gap-1.5 text-xs font-bold bg-emerald-600/15 text-emerald-700 border border-emerald-500/30 px-3 py-1 rounded-full">
+            <Sparkles className="w-3.5 h-3.5" />
+            Post 1 MV • Foto 2 MV • Vídeo 4 MV • Live até 200 MV
+          </span>
+        </div>
       </div>
+
+      {/* PAINEL DE NOTIFICAÇÕES E AUTORIZAÇÃO */}
+      {showNotificationsPanel && (
+        <div className="rounded-2xl border border-slate-200 bg-slate-50/90 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                Central de Notificações
+              </h3>
+              <p className="text-[11px] text-slate-600">
+                Status do navegador:{' '}
+                <strong>
+                  {browserPermission === 'granted'
+                    ? 'Autorizado'
+                    : browserPermission === 'denied'
+                      ? 'Bloqueado no navegador'
+                      : browserPermission === 'unsupported'
+                        ? 'Aviso apenas no site'
+                        : 'Aguardando autorização'}
+                </strong>
+              </p>
+            </div>
+
+            {browserPermission !== 'granted' &&
+              browserPermission !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={handleRequestNotificationPermission}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-slate-950 text-xs font-extrabold transition cursor-pointer"
+                >
+                  <Bell className="w-3.5 h-3.5" />
+                  <span>Autorizar Notificações</span>
+                </button>
+              )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs pt-1 border-t border-slate-200/80">
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 font-semibold">
+              <input
+                type="checkbox"
+                checked={notifyFollowingPosts}
+                onChange={(e) => setNotifyFollowingPosts(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>Avisar quando quem eu sigo postar algo</span>
+            </label>
+
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 font-semibold">
+              <input
+                type="checkbox"
+                checked={notifyPlatformUpdates}
+                onChange={(e) => setNotifyPlatformUpdates(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>Avisar quando a plataforma atualizar algo</span>
+            </label>
+          </div>
+
+          {notifications.length > 0 ? (
+            <div className="space-y-1.5 max-h-52 overflow-y-auto pt-1">
+              {notifications.map((n) => (
+                <div
+                  key={n.id}
+                  className="rounded-xl bg-white border border-slate-200/80 px-3 py-2 text-xs flex items-start justify-between gap-2"
+                >
+                  <div>
+                    <p className="font-bold text-slate-900">{n.title}</p>
+                    <p className="text-slate-600 mt-0.5">{n.detail}</p>
+                  </div>
+                  <span className="text-[10px] text-slate-400 shrink-0">
+                    {n.createdAt}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500 inline-flex items-center gap-1.5">
+              <BellOff className="w-3.5 h-3.5" />
+              Nenhuma notificação registrada no momento.
+            </p>
+          )}
+        </div>
+      )}
 
       {showBirthdayCelebration && (
         <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 flex items-center justify-between gap-2 text-xs text-emerald-950">
@@ -1146,6 +1827,108 @@ export default function SocialFeedCard({
           )}
         </div>
       )}
+
+      {/* PESQUISA DE PESSOAS E SUGESTÕES PARA SEGUIR */}
+      <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+              {normalizedSearch
+                ? 'Resultados da pesquisa de pessoas'
+                : 'Sugestões para seguir'}
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              Seguindo: <strong>{following.length}</strong>{' '}
+              {following.length === 1 ? 'pessoa' : 'pessoas'}
+            </p>
+          </div>
+
+          <div className="relative w-full sm:w-72">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={peopleSearch}
+              onChange={(e) => setPeopleSearch(e.target.value)}
+              placeholder="Pesquisar pessoas por nome ou @usuario..."
+              className="w-full rounded-xl border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        {isSearchingPeople && normalizedSearch ? (
+          <p className="text-xs text-slate-500">
+            Buscando contas em perfis...
+          </p>
+        ) : matchingPeople.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {matchingPeople.map((person) => {
+              const isFollowed = following.includes(person.name);
+              return (
+                <div
+                  key={person.name}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {person.avatar ? (
+                      <img
+                        src={person.avatar}
+                        alt={person.name}
+                        className="w-8 h-8 rounded-full object-cover border border-emerald-500/30 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-8 h-8 rounded-full bg-emerald-600/15 border border-emerald-500/30 text-emerald-800 font-black text-[11px] flex items-center justify-center shrink-0">
+                        {person.name.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 truncate">
+                        {person.name}
+                      </p>
+                      <p className="text-[10px] text-slate-500 truncate">
+                        {person.username ? `@${person.username} • ` : ''}
+                        {person.badge}
+                        {person.postsCount > 0
+                          ? ` • ${person.postsCount} ${
+                              person.postsCount === 1 ? 'post' : 'posts'
+                            }`
+                          : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFollow(person.name)}
+                    className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-full shrink-0 transition cursor-pointer ${
+                      isFollowed
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-900 text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    {isFollowed ? (
+                      <>
+                        <UserCheck className="w-3 h-3" />
+                        <span>Seguindo</span>
+                      </>
+                    ) : (
+                      <>
+                        <UserPlus className="w-3 h-3" />
+                        <span>Seguir</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">
+            {normalizedSearch
+              ? `Nenhuma pessoa encontrada para "${peopleSearch.trim()}".`
+              : 'Novos perfis aparecerão aqui assim que outras contas entrarem ou publicarem na Mavitai.'}
+          </p>
+        )}
+      </div>
 
       {/* BLOCO DE COMUNIDADES */}
       <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
@@ -1276,7 +2059,7 @@ export default function SocialFeedCard({
             {(
               [
                 { id: 'text_photo', label: 'Foto / Texto', icon: Camera },
-                { id: 'short_video', label: 'Vídeo Curto', icon: Video },
+                { id: 'short_video', label: 'Vídeo Curto / Reel', icon: Video },
                 { id: 'live', label: 'Iniciar Live', icon: Radio },
               ] as const
             ).map((typeItem) => {
@@ -1443,7 +2226,7 @@ export default function SocialFeedCard({
             mediaType === 'live'
               ? 'Sobre o que vai ser a sua live?'
               : mediaType === 'short_video'
-                ? 'Descreva o vídeo curto ou a execução exibida...'
+                ? 'Descreva o vídeo curto / Reel ou a execução exibida...'
                 : 'Como foi seu treino, sua refeição ou sua vitória de hoje?'
           }
           className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
@@ -1559,7 +2342,7 @@ export default function SocialFeedCard({
             {mediaType === 'live'
               ? 'Publicar Live no Feed'
               : mediaType === 'short_video'
-                ? 'Publicar Vídeo Curto'
+                ? 'Publicar Vídeo Curto / Reel'
                 : 'Publicar no Feed'}
           </button>
         </div>
@@ -1570,7 +2353,7 @@ export default function SocialFeedCard({
           [
             { id: 'all', label: 'Tudo' },
             { id: 'text_photo', label: 'Fotos & Posts' },
-            { id: 'short_video', label: 'Vídeos Curtos' },
+            { id: 'short_video', label: 'Vídeos Curtos / Reels' },
             { id: 'live', label: 'Lives' },
           ] as const
         ).map((tab) => (
@@ -1666,7 +2449,7 @@ export default function SocialFeedCard({
                         )}
                         {post.mediaType === 'short_video' && (
                           <span className="text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-full">
-                            Vídeo Curto
+                            Reel / Vídeo Curto
                           </span>
                         )}
                         {post.mediaType === 'live' && (
@@ -1752,7 +2535,7 @@ export default function SocialFeedCard({
                 )}
 
                 {post.mediaType === 'short_video' && post.videoUrl && (
-                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-black">
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-black space-y-2 pb-2">
                     {post.videoError ? (
                       <div className="p-6 text-center text-xs text-slate-300">
                         Não foi possível reproduzir este vídeo. Tente outro arquivo MP4/WEBM ou um link direto de vídeo.
@@ -1767,6 +2550,16 @@ export default function SocialFeedCard({
                         className="w-full max-h-96 object-contain mx-auto"
                       />
                     )}
+                    <div className="px-3 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenInReels(post)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer"
+                      >
+                        <Film className="w-3.5 h-3.5" />
+                        <span>Abrir em Reels</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 

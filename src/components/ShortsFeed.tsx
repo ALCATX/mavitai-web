@@ -1,69 +1,209 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { getSupabaseClient } from '@/lib/supabase';
 
-interface VideoPost {
+interface ReelCommentItem {
+  id: string;
+  author: string;
+  text: string;
+  createdAt: string;
+}
+
+interface ReelVideoItem {
   id: string;
   author: string;
   handle: string;
   avatar: string;
+  avatarUrl?: string;
   description: string;
   tags: string[];
+  videoUrl?: string;
   likes: number;
-  comments: number;
+  comments: ReelCommentItem[];
   shares: number;
-  fitcoinsReward: number;
-  videoBgColor: string; // Simulação visual do vídeo
+  mavicoinsReward: number;
+  videoBgColor: string;
 }
 
 interface ShortsFeedProps {
   onEarnMavicoins: (amount: number) => void;
 }
 
-const MOCK_VIDEOS: VideoPost[] = [
-  {
-    id: '1',
-    author: 'Lucas Treinos',
-    handle: '@lucas_fit',
-    avatar: '🏋️‍♂️',
-    description: 'Treino insano de pernas em 15 minutos! Bota pra moer 🔥💪',
-    tags: ['#LegDay', '#Crossfit', '#Mavitai'],
-    likes: 1240,
-    comments: 89,
-    shares: 45,
-    fitcoinsReward: 10,
-    videoBgColor: 'from-amber-900 to-slate-900'
-  },
-  {
-    id: '2',
-    author: 'Nutri Carol',
-    handle: '@carol_nutri',
-    avatar: '🥗',
-    description: 'Receita rápida de pré-treino anabólico em 2 minutos! Pega a dica 👇',
-    tags: ['#DietaFitness', '#ReceitasFit', '#FittarNutri'],
-    likes: 3420,
-    comments: 210,
-    shares: 112,
-    fitcoinsReward: 15,
-    videoBgColor: 'from-emerald-900 to-slate-900'
+const FEED_STORAGE_KEY = 'mavitai_social_feed_posts';
+
+const EXAMPLE_AUTHORS = ['camila rocha', 'lucas mendes', 'lucas treinos', 'nutri carol'];
+
+function isBlockedExampleAuthor(name?: string): boolean {
+  const norm = (name || '').trim().toLowerCase();
+  return EXAMPLE_AUTHORS.includes(norm);
+}
+
+function mapPostToReel(post: Record<string, unknown>, index: number): ReelVideoItem | null {
+  const mediaType = String(post.mediaType ?? post.media_type ?? '');
+  const rawVideoUrl = typeof (post.videoUrl ?? post.video_url) === 'string'
+    ? String(post.videoUrl ?? post.video_url).trim()
+    : '';
+
+  if (mediaType !== 'short_video' || !rawVideoUrl || rawVideoUrl.startsWith('blob:')) {
+    return null;
   }
-];
+
+  const author = String(post.author || 'Atleta Mavitai').trim();
+  if (isBlockedExampleAuthor(author)) {
+    return null;
+  }
+
+  const category = String(post.category || 'Treino');
+  const rawComments = Array.isArray(post.comments) ? post.comments : [];
+  const mappedComments: ReelCommentItem[] = rawComments.map((c, cIdx) => {
+    const item = (c || {}) as Record<string, unknown>;
+    return {
+      id: String(item.id || `rc-${cIdx}`),
+      author: String(item.author || 'Atleta'),
+      text: String(item.text || ''),
+      createdAt: String(item.createdAt || 'Agora'),
+    };
+  });
+
+  const likedList = post.likedBy ?? post.liked_by;
+  const rawLikes =
+    typeof (post.likes ?? post.likes_count) === 'number'
+      ? Number(post.likes ?? post.likes_count)
+      : Array.isArray(likedList)
+        ? likedList.length
+        : 0;
+
+  const slugHandle = author
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+
+  const gradients = [
+    'from-emerald-950 via-slate-900 to-black',
+    'from-indigo-950 via-slate-900 to-black',
+    'from-rose-950 via-slate-900 to-black',
+  ];
+
+  return {
+    id: String(post.id || `reel-${index}`),
+    author,
+    handle: `@${slugHandle || 'atleta_mavitai'}`,
+    avatar: author.slice(0, 2).toUpperCase(),
+    avatarUrl:
+      typeof (post.authorAvatar ?? post.author_avatar) === 'string'
+        ? String(post.authorAvatar ?? post.author_avatar)
+        : undefined,
+    description: String(post.content || 'Reel publicado na comunidade Mavitai.'),
+    tags: [`#${category.replace(/\s+/g, '')}`, '#Reels', '#Mavitai'],
+    videoUrl: rawVideoUrl,
+    likes: rawLikes,
+    comments: mappedComments,
+    shares: 0,
+    mavicoinsReward: 10,
+    videoBgColor: gradients[index % gradients.length],
+  };
+}
 
 export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [watchProgress, setWatchProgress] = useState(0);
+  const [reels, setReels] = useState<ReelVideoItem[]>([]);
+  const [currentIndex, setCurrentIndex] = useState<number>(0);
+  const [watchProgress, setWatchProgress] = useState<number>(0);
   const [claimedRewards, setClaimedRewards] = useState<Record<string, boolean>>({});
-  const [likesCount, setLikesCount] = useState<Record<string, number>>({
-    '1': 1240,
-    '2': 3420
-  });
   const [isLiked, setIsLiked] = useState<Record<string, boolean>>({});
+  const [extraLikes, setExtraLikes] = useState<Record<string, number>>({});
+  const [localComments, setLocalComments] = useState<Record<string, ReelCommentItem[]>>({});
+  const [showComments, setShowComments] = useState<boolean>(false);
+  const [commentText, setCommentText] = useState<string>('');
+  const [sharesCount, setSharesCount] = useState<Record<string, number>>({});
+  const [videoPlaybackError, setVideoPlaybackError] = useState<boolean>(false);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  const currentVideo = MOCK_VIDEOS[currentIndex];
+  const loadReels = async (preferredPostId?: string) => {
+    const collected: ReelVideoItem[] = [];
+    const seenIds = new Set<string>();
 
-  // Simulação da barra de progresso do Kwai (recompensa por assistir)
+    try {
+      const saved = localStorage.getItem(FEED_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          parsed.forEach((item, idx) => {
+            const mapped = mapPostToReel(item as Record<string, unknown>, idx);
+            if (mapped && !seenIds.has(mapped.id)) {
+              seenIds.add(mapped.id);
+              collected.push(mapped);
+            }
+          });
+        }
+      }
+    } catch {}
+
+    const sb = getSupabaseClient();
+    if (sb) {
+      try {
+        const { data } = await sb
+          .from('posts')
+          .select('*')
+          .eq('media_type', 'short_video')
+          .order('created_at', { ascending: false })
+          .limit(50);
+
+        if (Array.isArray(data)) {
+          data.forEach((row, idx) => {
+            const mapped = mapPostToReel(row as Record<string, unknown>, idx);
+            if (mapped && !seenIds.has(mapped.id)) {
+              seenIds.add(mapped.id);
+              collected.push(mapped);
+            }
+          });
+        }
+      } catch {}
+    }
+
+    setReels(collected);
+
+    if (preferredPostId && collected.length > 0) {
+      const foundIdx = collected.findIndex((r) => r.id === preferredPostId);
+      if (foundIdx >= 0) {
+        setCurrentIndex(foundIdx);
+      }
+    }
+  };
+
   useEffect(() => {
+    let targetId: string | undefined;
+    if (typeof window !== 'undefined') {
+      try {
+        targetId = sessionStorage.getItem('mavitai_selected_reel_post_id') || undefined;
+      } catch {}
+    }
+    loadReels(targetId);
+
+    const handleOpenReelsEvent = (event: Event) => {
+      const customEvent = event as CustomEvent<{ postId?: string }>;
+      const requestedId = customEvent.detail?.postId;
+      loadReels(requestedId);
+    };
+
+    window.addEventListener('mavitai:open-reels', handleOpenReelsEvent);
+    return () => {
+      window.removeEventListener('mavitai:open-reels', handleOpenReelsEvent);
+    };
+  }, []);
+
+  const currentVideo = reels[currentIndex] || null;
+
+  useEffect(() => {
+    setVideoPlaybackError(false);
+    setShowComments(false);
     setWatchProgress(0);
+
+    if (!currentVideo) return;
+
     const interval = setInterval(() => {
       setWatchProgress((prev) => {
         if (prev >= 100) {
@@ -75,129 +215,268 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
     }, 400);
 
     return () => clearInterval(interval);
-  }, [currentIndex]);
+  }, [currentIndex, currentVideo?.id]);
+
+  if (!currentVideo) {
+    return (
+      <div className="w-full max-w-md mx-auto rounded-3xl border border-slate-200 bg-slate-50 p-6 text-center space-y-2">
+        <p className="text-sm font-bold text-slate-900">
+          Nenhum Reel / Vídeo Curto publicado ainda
+        </p>
+        <p className="text-xs text-slate-600">
+          Publique um vídeo curto (com link direto ou vídeo salvo) no Feed da Mavitai para assistir e navegar aqui no modo Reels.
+        </p>
+      </div>
+    );
+  }
+
+  const baseLikes = currentVideo.likes + (extraLikes[currentVideo.id] || 0);
+  const allComments = [
+    ...currentVideo.comments,
+    ...(localComments[currentVideo.id] || []),
+  ];
+  const totalShares = currentVideo.shares + (sharesCount[currentVideo.id] || 0);
 
   const handleClaimCoins = () => {
     if (!claimedRewards[currentVideo.id] && watchProgress >= 100) {
       setClaimedRewards((prev) => ({ ...prev, [currentVideo.id]: true }));
-      onEarnMavicoins(currentVideo.fitcoinsReward);
+      onEarnMavicoins(currentVideo.mavicoinsReward);
     }
   };
 
   const toggleLike = (id: string) => {
-    const liked = isLiked[id];
+    const liked = Boolean(isLiked[id]);
     setIsLiked((prev) => ({ ...prev, [id]: !liked }));
-    setLikesCount((prev) => ({
+    setExtraLikes((prev) => ({
       ...prev,
-      [id]: liked ? prev[id] - 1 : prev[id] + 1
+      [id]: (prev[id] || 0) + (liked ? -1 : 1),
     }));
   };
 
+  const handleAddComment = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = commentText.trim();
+    if (!clean) return;
+    const entry: ReelCommentItem = {
+      id: `rc-${Date.now()}`,
+      author: 'Você',
+      text: clean,
+      createdAt: 'Agora',
+    };
+    setLocalComments((prev) => ({
+      ...prev,
+      [currentVideo.id]: [...(prev[currentVideo.id] || []), entry],
+    }));
+    setCommentText('');
+  };
+
+  const handleShare = async () => {
+    setSharesCount((prev) => ({
+      ...prev,
+      [currentVideo.id]: (prev[currentVideo.id] || 0) + 1,
+    }));
+    const url = typeof window !== 'undefined' ? window.location.href : 'https://mavitai.app';
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(`${currentVideo.description} ${url}`);
+        setShareToast('Link copiado para compartilhar!');
+        setTimeout(() => setShareToast(null), 2000);
+      }
+    } catch {}
+  };
+
   const handleNext = () => {
-    if (currentIndex < MOCK_VIDEOS.length - 1) {
-      setCurrentIndex((prev) => prev + 1);
-    } else {
-      setCurrentIndex(0); // Loop de exemplo
-    }
+    if (reels.length <= 1) return;
+    setCurrentIndex((prev) => (prev + 1) % reels.length);
   };
 
   return (
-    <div className="relative w-full max-w-sm mx-auto h-[600px] bg-black rounded-3xl overflow-hidden border-2 border-slate-800 shadow-2xl flex flex-col justify-between">
-      {/* SIMULADOR DE VÍDEO (FUNDO DINÂMICO) */}
-      <div className={`absolute inset-0 bg-gradient-to-b ${currentVideo.videoBgColor} flex items-center justify-center`}>
-        <div className="text-center p-6">
-          <span className="text-6xl animate-bounce block mb-2">{currentVideo.avatar}</span>
-          <p className="text-xs text-slate-600 font-mono">[ Em execução: Vídeo Curto #{currentVideo.id} ]</p>
-        </div>
+    <div className="relative w-full max-w-sm mx-auto h-[620px] bg-black rounded-3xl overflow-hidden border-2 border-slate-800 shadow-2xl flex flex-col justify-between text-white">
+      {/* PLAYER DE VÍDEO REAL */}
+      <div
+        className={`absolute inset-0 bg-gradient-to-b ${currentVideo.videoBgColor} flex items-center justify-center`}
+      >
+        {currentVideo.videoUrl && !videoPlaybackError ? (
+          <video
+            ref={videoRef}
+            key={currentVideo.videoUrl}
+            src={currentVideo.videoUrl}
+            controls
+            autoPlay
+            playsInline
+            loop
+            onError={() => setVideoPlaybackError(true)}
+            className="w-full h-full object-contain bg-black"
+          />
+        ) : (
+          <div className="text-center p-6 space-y-2">
+            <span className="text-5xl block">🎬</span>
+            <p className="text-xs text-slate-300">
+              Não foi possível carregar o vídeo deste Reel.
+            </p>
+          </div>
+        )}
       </div>
 
-      {/* TOP BAR: RECOMPENSA DE MAVICOINS ESTILO KWAI */}
-      <div className="relative z-10 p-4 flex justify-between items-center bg-gradient-to-b from-black/80 to-transparent">
-        <div className="flex items-center gap-2 bg-slate-900/80 px-3 py-1.5 rounded-full border border-amber-500/40">
-          <div className="relative flex items-center justify-center w-7 h-7 bg-emerald-600 text-slate-950 font-bold text-xs rounded-full">
-            🪙
-          </div>
-          <div className="w-24 bg-white h-2 rounded-full overflow-hidden border border-slate-200">
-            <div 
+      {/* TOP BAR: RECOMPENSA MV + NAVEGAÇÃO */}
+      <div className="relative z-10 p-4 flex justify-between items-center gap-2 bg-gradient-to-b from-black/80 to-transparent">
+        <div className="flex items-center gap-2 bg-slate-900/85 px-3 py-1.5 rounded-full border border-amber-500/40">
+          <span className="text-xs font-bold">🪙</span>
+          <div className="w-20 bg-white/20 h-2 rounded-full overflow-hidden">
+            <div
               className="bg-emerald-500 h-full transition-all duration-300"
               style={{ width: `${watchProgress}%` }}
             />
           </div>
           <button
+            type="button"
             onClick={handleClaimCoins}
             disabled={watchProgress < 100 || claimedRewards[currentVideo.id]}
-            className={`text-xs px-2 py-1 rounded-full font-bold transition ${
+            className={`text-xs px-2 py-1 rounded-full font-bold transition cursor-pointer ${
               claimedRewards[currentVideo.id]
-                ? 'bg-slate-200 text-slate-600 cursor-not-allowed'
+                ? 'bg-slate-700 text-slate-300 cursor-not-allowed'
                 : watchProgress === 100
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-slate-950 animate-pulse'
-                : 'bg-white text-slate-500 opacity-50'
+                  ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                  : 'bg-white/15 text-slate-300 opacity-60'
             }`}
           >
-            {claimedRewards[currentVideo.id] ? 'Coletado' : `+${currentVideo.fitcoinsReward} MV`}
+            {claimedRewards[currentVideo.id]
+              ? 'Coletado'
+              : `+${currentVideo.mavicoinsReward} MV`}
           </button>
         </div>
 
-        <button 
+        <button
+          type="button"
           onClick={handleNext}
-          className="bg-slate-100 hover:bg-white text-xs text-slate-700 border border-slate-200 px-3 py-1.5 rounded-full"
+          className="bg-white/15 hover:bg-white/25 text-xs text-white font-bold border border-white/20 px-3 py-1.5 rounded-full transition cursor-pointer"
         >
-          Próximo ⬇️
+          Próximo ({currentIndex + 1}/{reels.length}) ⬇️
         </button>
       </div>
 
-      {/* PAINEL LATERAL DE ENGAJAMENTO (DIREITA) */}
-      <div className="relative z-10 p-4 flex flex-col justify-end items-end gap-5">
-        {/* BOTÃO CURTIR */}
-        <button 
+      {/* PAINEL LATERAL DE ENGAJAMENTO */}
+      <div className="relative z-10 p-4 flex flex-col justify-end items-end gap-4">
+        <button
+          type="button"
           onClick={() => toggleLike(currentVideo.id)}
-          className="flex flex-col items-center gap-1 group"
+          className="flex flex-col items-center gap-1 group cursor-pointer"
         >
-          <div className={`p-3 rounded-full border transition ${
-            isLiked[currentVideo.id] 
-              ? 'bg-rose-500/20 border-rose-500 text-rose-500' 
-              : 'bg-slate-100 border-slate-200 text-slate-900 group-hover:bg-white'
-          }`}>
+          <div
+            className={`p-3 rounded-full border transition ${
+              isLiked[currentVideo.id]
+                ? 'bg-rose-500/25 border-rose-500 text-rose-400'
+                : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80'
+            }`}
+          >
             ❤️
           </div>
-          <span className="text-xs font-bold text-slate-900 drop-shadow">
-            {likesCount[currentVideo.id]}
+          <span className="text-xs font-bold text-white drop-shadow">
+            {baseLikes}
           </span>
         </button>
 
-        {/* BOTÃO COMENTAR */}
-        <button className="flex flex-col items-center gap-1 group">
-          <div className="p-3 rounded-full bg-slate-100 border border-slate-200 text-slate-900 group-hover:bg-white">
+        <button
+          type="button"
+          onClick={() => setShowComments((prev) => !prev)}
+          className="flex flex-col items-center gap-1 group cursor-pointer"
+        >
+          <div className="p-3 rounded-full bg-black/60 border border-white/20 text-white group-hover:bg-black/80">
             💬
           </div>
-          <span className="text-xs font-bold text-slate-900 drop-shadow">{currentVideo.comments}</span>
+          <span className="text-xs font-bold text-white drop-shadow">
+            {allComments.length}
+          </span>
         </button>
 
-        {/* BOTÃO COMPARTILHAR */}
-        <button className="flex flex-col items-center gap-1 group">
-          <div className="p-3 rounded-full bg-slate-100 border border-slate-200 text-slate-900 group-hover:bg-white">
+        <button
+          type="button"
+          onClick={handleShare}
+          className="flex flex-col items-center gap-1 group cursor-pointer"
+        >
+          <div className="p-3 rounded-full bg-black/60 border border-white/20 text-white group-hover:bg-black/80">
             ↗️
           </div>
-          <span className="text-xs font-bold text-slate-900 drop-shadow">{currentVideo.shares}</span>
+          <span className="text-xs font-bold text-white drop-shadow">
+            {totalShares}
+          </span>
         </button>
       </div>
 
-      {/* RODAPÉ: AUTOR E DESCRIÇÃO DO VÍDEO */}
-      <div className="relative z-10 p-4 bg-gradient-to-t from-black via-black/60 to-transparent">
-        <div className="flex items-center gap-2 mb-2">
-          <span className="text-xl">{currentVideo.avatar}</span>
-          <div>
-            <h4 className="font-bold text-sm text-slate-900">{currentVideo.author}</h4>
-            <p className="text-xs text-emerald-600">{currentVideo.handle}</p>
-          </div>
-          <button className="ml-auto text-xs bg-emerald-600 text-slate-950 font-bold px-3 py-1 rounded-full hover:bg-emerald-500">
-            Seguir
-          </button>
+      {shareToast && (
+        <div className="relative z-10 mx-4 mb-2 rounded-xl bg-emerald-600 text-slate-950 text-xs font-bold px-3 py-1.5 text-center">
+          {shareToast}
         </div>
-        <p className="text-xs text-slate-800 line-clamp-2 mb-2">{currentVideo.description}</p>
+      )}
+
+      {/* GAVETA DE COMENTÁRIOS */}
+      {showComments && (
+        <div className="relative z-10 mx-3 mb-2 rounded-2xl bg-slate-950/95 border border-white/15 p-3 space-y-2 max-h-44 overflow-y-auto">
+          <div className="flex items-center justify-between text-xs font-bold text-slate-200">
+            <span>Comentários ({allComments.length})</span>
+            <button
+              type="button"
+              onClick={() => setShowComments(false)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              Fechar
+            </button>
+          </div>
+          <div className="space-y-1">
+            {allComments.map((c) => (
+              <p key={c.id} className="text-[11px] text-slate-200">
+                <strong className="text-emerald-400">{c.author}:</strong> {c.text}
+              </p>
+            ))}
+          </div>
+          <form onSubmit={handleAddComment} className="flex gap-1.5 pt-1">
+            <input
+              type="text"
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              placeholder="Comentar no Reel..."
+              className="flex-1 rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs px-2.5 py-1 cursor-pointer"
+            >
+              Enviar
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* RODAPÉ: AUTOR E DESCRIÇÃO */}
+      <div className="relative z-10 p-4 bg-gradient-to-t from-black via-black/75 to-transparent">
+        <div className="flex items-center gap-2.5 mb-2">
+          {currentVideo.avatarUrl ? (
+            <img
+              src={currentVideo.avatarUrl}
+              alt={currentVideo.author}
+              className="w-9 h-9 rounded-full object-cover border border-emerald-400/50"
+            />
+          ) : (
+            <div className="w-9 h-9 rounded-full bg-emerald-600/25 border border-emerald-400/50 text-emerald-300 font-black text-xs flex items-center justify-center">
+              {currentVideo.avatar}
+            </div>
+          )}
+          <div>
+            <h4 className="font-bold text-sm text-white">
+              {currentVideo.author}
+            </h4>
+            <p className="text-xs text-emerald-400">{currentVideo.handle}</p>
+          </div>
+        </div>
+        <p className="text-xs text-slate-100 line-clamp-2 mb-2">
+          {currentVideo.description}
+        </p>
         <div className="flex gap-1 flex-wrap">
           {currentVideo.tags.map((tag, idx) => (
-            <span key={idx} className="text-[10px] text-emerald-600 font-semibold bg-emerald-600/10 px-1.5 py-0.5 rounded">
+            <span
+              key={idx}
+              className="text-[10px] text-emerald-300 font-semibold bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded"
+            >
               {tag}
             </span>
           ))}
