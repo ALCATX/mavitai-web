@@ -1,48 +1,100 @@
 import { NextResponse } from 'next/server';
-import { GoogleGenerativeAI } from '@google/generative-ai';
-
-// Chave temporária inserida diretamente para teste
-const API_KEY = "AQ.Ab8RN6Ldm5wuDXz5W4d3RHknwSHJZ9iaReO4EbZdbjdMOuiRMQ";
-const genAI = new GoogleGenerativeAI(API_KEY);
 
 export async function POST(req: Request) {
   try {
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+      return NextResponse.json(
+        { error: 'GEMINI_API_KEY ausente no .env.local.' },
+        { status: 500 }
+      );
+    }
+
     const body = await req.json();
     const { imageBase64, mimeType } = body;
 
-    console.log("-> [BACKEND] Requisição recebida com sucesso!");
-
     if (!imageBase64) {
-      return NextResponse.json({ error: 'Nenhuma imagem foi enviada.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Nenhuma imagem foi enviada.' },
+        { status: 400 }
+      );
     }
 
-    // Atualizado para a versão estável mais recente do modelo Flash
-    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
-    const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
+    const cleanBase64 = String(imageBase64).replace(
+      /^data:image\/[a-zA-Z0-9+.-]+;base64,/,
+      ''
+    );
 
-    const prompt = "Identifique os alimentos desta imagem e retorne APENAS um JSON no formato: {\"mealName\": \"string\", \"calories\": 0, \"protein\": 0, \"carbs\": 0, \"fat\": 0, \"healthScore\": 0, \"summary\": \"string\"}";
+    const prompt =
+      'Analise os alimentos desta imagem usando porções médias visuais consistentes. O campo healthScore deve ser um número inteiro de 0 a 100 (nunca de 0 a 10), coerente com a qualidade e o equilíbrio nutricional do prato e com o texto de summary (por exemplo: refeições equilibradas com proteína magra, fibras e vegetais tendem a ficar entre 75 e 95; refeições muito calóricas ou ultraprocessadas ficam mais baixas). Retorne APENAS um JSON válido neste formato exato (números inteiros, sem markdown e sem texto extra): {"mealName": "string", "calories": 0, "protein": 0, "carbs": 0, "fat": 0, "healthScore": 0, "summary": "string"}';
 
-    const result = await model.generateContent([
-      prompt,
-      {
-        inlineData: {
-          data: cleanBase64,
-          mimeType: mimeType || 'image/jpeg',
+    const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+    let lastErrorMessage = 'Falha ao comunicar com a API Gemini.';
+
+    for (const modelName of modelsToTry) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
         },
-      },
-    ]);
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: mimeType || 'image/jpeg',
+                    data: cleanBase64,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0,
+          },
+        }),
+      });
 
-    const text = result.response.text();
-    console.log("-> [BACKEND] Resposta do Gemini:", text);
+      const payload = await response.json().catch(() => null);
 
-    const jsonCleaned = text.replace(/```json/g, '').replace(/```/g, '').trim();
-    const data = JSON.parse(jsonCleaned);
+      if (!response.ok) {
+        lastErrorMessage =
+          payload?.error?.message || `HTTP ${response.status} em ${modelName}`;
+        console.warn(`-> [BACKEND] Erro em ${modelName}:`, lastErrorMessage);
+        continue;
+      }
 
-    return NextResponse.json(data);
+      const text: string =
+        payload?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+
+      if (!text) {
+        lastErrorMessage = `Resposta vazia do modelo ${modelName}`;
+        continue;
+      }
+
+      const jsonCleaned = text
+        .replace(/```json/gi, '')
+        .replace(/```/g, '')
+        .trim();
+
+      const data = JSON.parse(jsonCleaned);
+      return NextResponse.json(data);
+    }
+
+    return NextResponse.json({ error: lastErrorMessage }, { status: 500 });
   } catch (error: any) {
-    console.error('-> [ERRO NO BACKEND]:', error);
+    console.error('-> [ERRO NO BACKEND /api/analyze-meal]:', error);
+    const causeMsg = error?.cause?.message ? ` (${error.cause.message})` : '';
     return NextResponse.json(
-      { error: error?.message || 'Erro interno ao analisar imagem.' },
+      {
+        error: `${error?.message || 'Erro interno ao analisar imagem.'}${causeMsg}`,
+      },
       { status: 500 }
     );
   }
