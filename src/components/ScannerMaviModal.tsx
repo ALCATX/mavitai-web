@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Camera,
+  Image as ImageIcon,
   Sparkles,
   CheckCircle2,
   Flame,
@@ -371,6 +372,9 @@ export default function ScannerFittModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
 
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -398,6 +402,7 @@ export default function ScannerFittModal({
       };
       reader.readAsDataURL(file);
     }
+    e.target.value = '';
   };
 
   const analyzeMealWithGemini = async (imageBase64: string, mimeType: string) => {
@@ -672,18 +677,54 @@ export default function ScannerFittModal({
 
         {!selectedImage && (
           <div className="space-y-4">
-            <label className="border-2 border-dashed border-slate-700 hover:border-emerald-500/60 bg-[#080d1a] rounded-2xl p-8 flex flex-col items-center justify-center cursor-pointer transition group">
-              <div className="w-14 h-14 rounded-full bg-slate-800 group-hover:bg-emerald-600/20 text-slate-300 group-hover:text-emerald-400 flex items-center justify-center mb-3 transition">
+            <div className="border-2 border-dashed border-slate-700 bg-[#080d1a] rounded-2xl p-6 sm:p-8 flex flex-col items-center justify-center text-center">
+              <div className="w-14 h-14 rounded-full bg-emerald-600/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center mb-3">
                 <Camera className="w-7 h-7" />
               </div>
-              <p className="text-sm font-bold text-slate-100 group-hover:text-emerald-400 transition">
-                Tirar foto ou enviar da galeria
+              <p className="text-sm font-bold text-slate-100">
+                Como você quer enviar a foto do prato?
               </p>
-              <p className="text-xs text-slate-400 mt-1">
-                A IA Maví irá identificar cada ingrediente real
+              <p className="text-xs text-slate-400 mt-1 max-w-xs">
+                A IA Maví irá identificar cada ingrediente real, calorias e macros
               </p>
-              <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
-            </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full mt-5">
+                <button
+                  type="button"
+                  onClick={() => cameraInputRef.current?.click()}
+                  className="w-full bg-emerald-600 hover:bg-emerald-500 text-slate-950 text-xs font-bold py-3 px-4 rounded-xl transition flex items-center justify-center gap-2"
+                >
+                  <Camera className="w-4 h-4" />
+                  Tirar Foto
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="w-full bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-xs font-bold py-3 px-4 rounded-xl transition flex items-center justify-center gap-2"
+                >
+                  <ImageIcon className="w-4 h-4" />
+                  Escolher da Galeria
+                </button>
+              </div>
+
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handleImageUpload}
+                className="hidden"
+              />
+
+              <input
+                ref={galleryInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleImageUpload}
+                className="hidden"
+              />
+            </div>
           </div>
         )}
 
