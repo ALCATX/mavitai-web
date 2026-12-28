@@ -14,6 +14,8 @@ import {
   Share2,
   Send,
   Coins,
+  Scale,
+  Utensils,
 } from 'lucide-react';
 
 export interface MealSharePayload {
@@ -366,6 +368,8 @@ export default function ScannerFittModal({
 }: ScannerFittModalProps) {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [watermarkedImage, setWatermarkedImage] = useState<string | null>(null);
+  const [dishDetails, setDishDetails] = useState<string>('');
+  const [portionGrams, setPortionGrams] = useState<string>('');
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isPreparingShare, setIsPreparingShare] = useState<boolean>(false);
   const [result, setResult] = useState<AnalysisResult | null>(null);
@@ -387,6 +391,13 @@ export default function ScannerFittModal({
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
+
+  const parsedGrams = Number(portionGrams.replace(',', '.').trim());
+  const validGrams =
+    portionGrams.trim().length > 0 && Number.isFinite(parsedGrams) && parsedGrams > 0
+      ? Math.round(parsedGrams)
+      : null;
+  const trimmedDetails = dishDetails.trim();
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -411,12 +422,27 @@ export default function ScannerFittModal({
     setErrorMsg(null);
 
     try {
+      const optionalParts: string[] = [];
+      if (trimmedDetails) {
+        optionalParts.push(`Ingredientes/itens no prato: ${trimmedDetails}`);
+      }
+      if (validGrams) {
+        optionalParts.push(`Peso total aproximado: ${validGrams}g`);
+      }
+      const optionalNotes = optionalParts.join(' | ');
+
       const response = await fetch('/api/analyze-meal', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ imageBase64, mimeType }),
+        body: JSON.stringify({
+          imageBase64,
+          mimeType,
+          dishDetails: trimmedDetails || undefined,
+          portionGrams: validGrams ?? undefined,
+          optionalNotes: optionalNotes || undefined,
+        }),
       });
 
       const payload = await response.json().catch(() => null);
@@ -429,8 +455,16 @@ export default function ScannerFittModal({
         throw new Error(serverMessage);
       }
 
+      const baseDishName = String(
+        payload?.dishName ?? payload?.mealName ?? 'Refeição analisada'
+      );
+      const formattedDishName =
+        validGrams && !baseDishName.toLowerCase().includes(`${validGrams}g`)
+          ? `${baseDishName} (${validGrams}g)`
+          : baseDishName;
+
       const normalized: AnalysisResult = {
-        dishName: String(payload?.dishName ?? payload?.mealName ?? 'Refeição analisada'),
+        dishName: formattedDishName,
         calories: Number(payload?.calories ?? 0),
         protein: Number(payload?.protein ?? 0),
         carbs: Number(payload?.carbs ?? 0),
@@ -677,7 +711,55 @@ export default function ScannerFittModal({
 
         {!selectedImage && (
           <div className="space-y-4">
-            <div className="border-2 border-dashed border-slate-700 bg-[#080d1a] rounded-2xl p-6 sm:p-8 flex flex-col items-center justify-center text-center">
+            <div className="bg-[#080d1a] border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-emerald-400">
+                  Detalhes extras para maior precisão
+                </span>
+                <span className="text-[11px] text-slate-400">Não obrigatório</span>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="scanner-dish-details"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 mb-1.5"
+                >
+                  <Utensils className="w-3.5 h-3.5 text-emerald-400" />
+                  O que tem no prato? (opcional)
+                </label>
+                <input
+                  id="scanner-dish-details"
+                  type="text"
+                  value={dishDetails}
+                  onChange={(e) => setDishDetails(e.target.value)}
+                  placeholder="Ex.: 150g frango grelhado, arroz integral, feijão e azeite"
+                  className="w-full rounded-xl bg-[#0d1527] border border-slate-700 focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="scanner-portion-grams"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 mb-1.5"
+                >
+                  <Scale className="w-3.5 h-3.5 text-emerald-400" />
+                  Quantidade em gramas (opcional)
+                </label>
+                <input
+                  id="scanner-portion-grams"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={5000}
+                  value={portionGrams}
+                  onChange={(e) => setPortionGrams(e.target.value)}
+                  placeholder="Ex.: 350"
+                  className="w-full rounded-xl bg-[#0d1527] border border-slate-700 focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500"
+                />
+              </div>
+            </div>
+
+            <div className="border-2 border-dashed border-slate-700 bg-[#080d1a] rounded-2xl p-6 sm:p-7 flex flex-col items-center justify-center text-center">
               <div className="w-14 h-14 rounded-full bg-emerald-600/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center mb-3">
                 <Camera className="w-7 h-7" />
               </div>
@@ -685,7 +767,7 @@ export default function ScannerFittModal({
                 Como você quer enviar a foto do prato?
               </p>
               <p className="text-xs text-slate-400 mt-1 max-w-xs">
-                A IA Maví irá identificar cada ingrediente real, calorias e macros
+                Você pode enviar só a foto ou complementar com ingredientes e gramas
               </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full mt-5">
