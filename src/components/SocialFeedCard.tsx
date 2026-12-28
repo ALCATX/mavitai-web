@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { ExtendedUserProfile } from '@/components/UserMenuModal';
 import { getSupabaseClient } from '@/lib/supabase';
+import { trackDailyChallengeProgress } from '@/components/DailyChallengesCard';
 
 interface FeedComment {
   id: string;
@@ -438,12 +439,10 @@ export default function SocialFeedCard({
   const [hydrated, setHydrated] = useState<boolean>(false);
   const [feedFilter, setFeedFilter] = useState<'all' | PostMediaType>('all');
 
-  // Busca de pessoas e sugestões para seguir
   const [peopleSearch, setPeopleSearch] = useState<string>('');
   const [remoteSearchResults, setRemoteSearchResults] = useState<SuggestedMember[]>([]);
   const [isSearchingPeople, setIsSearchingPeople] = useState<boolean>(false);
 
-  // Notificações autorizadas (seguidos + atualizações da plataforma)
   const [browserPermission, setBrowserPermission] = useState<
     NotificationPermission | 'unsupported'
   >('default');
@@ -510,7 +509,6 @@ export default function SocialFeedCard({
     await sb.from('posts').upsert(mapPostToDbRow(post));
   };
 
-  // Registra e mantém atualizado o perfil do usuário na tabela profiles do Supabase
   useEffect(() => {
     if (!isAuthenticated || !userName.trim()) return;
     const sb = getSupabaseClient();
@@ -519,24 +517,24 @@ export default function SocialFeedCard({
     const cleanName = userName.trim();
     const slug = buildProfileSlug(cleanName, userProfile?.username);
     const rawGoals = (userProfile as { goals?: unknown } | undefined)?.goals;
-const goalText =
-  Array.isArray(rawGoals) && rawGoals.length > 0
-    ? String(rawGoals[0])
-    : typeof rawGoals === 'string' && rawGoals.trim()
-      ? rawGoals.trim()
-      : 'Atleta Mavitai';
+    const goalText =
+      Array.isArray(rawGoals) && rawGoals.length > 0
+        ? String(rawGoals[0])
+        : typeof rawGoals === 'string' && rawGoals.trim()
+          ? rawGoals.trim()
+          : 'Atleta Mavitai';
 
-sb.from('profiles')
-  .upsert({
-    id: slug,
-    full_name: cleanName,
-    username: userProfile?.username || slug,
-    avatar_url: userAvatar || null,
-    goal: goalText,
-    updated_at: new Date().toISOString(),
-  })
-  .then(() => {});
-}, [isAuthenticated, userName, userAvatar, userProfile?.username, userProfile?.goals]);
+    sb.from('profiles')
+      .upsert({
+        id: slug,
+        full_name: cleanName,
+        username: userProfile?.username || slug,
+        avatar_url: userAvatar || null,
+        goal: goalText,
+        updated_at: new Date().toISOString(),
+      })
+      .then(() => {});
+  }, [isAuthenticated, userName, userAvatar, userProfile?.username, userProfile?.goals]);
 
   const triggerSystemNotification = (title: string, body: string) => {
     if (
@@ -676,7 +674,6 @@ sb.from('profiles')
     } catch {}
   }, [notifications]);
 
-  // Garante aviso de atualização da plataforma quando autorizado
   useEffect(() => {
     if (!hydrated || !notifyPlatformUpdates) return;
     setNotifications((prev) => {
@@ -699,7 +696,6 @@ sb.from('profiles')
     });
   }, [hydrated, notifyPlatformUpdates]);
 
-  // Dispara notificação quando alguém que o usuário segue faz uma nova publicação
   useEffect(() => {
     if (!hydrated) return;
     if (!initialPostsLoadedRef.current) {
@@ -974,7 +970,6 @@ sb.from('profiles')
     } catch {}
   }, [hydrated, posts, following, communities]);
 
-  // Consulta direta no Supabase por nome, @username ou email ao digitar
   useEffect(() => {
     const term = peopleSearch.trim().replace(/^@/, '');
     if (!term) {
@@ -1349,6 +1344,11 @@ sb.from('profiles')
     setLiveTitle('');
     setIsComposerCameraFullscreen(false);
 
+    trackDailyChallengeProgress('challenge-feed-post', 1);
+    if (newCategory === 'Treino') {
+      trackDailyChallengeProgress('challenge-workout-session', 1);
+    }
+
     await syncPostToSupabase(createdPost);
 
     const earned = onEarnMavicoins(rewardAmount);
@@ -1398,11 +1398,14 @@ sb.from('profiles')
     if (!ensureAuth('curtir publicações')) return;
 
     let updated: SocialPost | null = null;
+    let didLikeNow = false;
+
     setPosts((prev) =>
       prev.map((post) => {
         if (post.id !== postId) return post;
         const currentList = Array.isArray(post.likedBy) ? post.likedBy : [];
         const nextLiked = !post.likedByMe;
+        didLikeNow = nextLiked;
         const updatedList = nextLiked
           ? Array.from(new Set([...currentList, currentUser]))
           : currentList.filter((name) => name !== currentUser);
@@ -1415,6 +1418,10 @@ sb.from('profiles')
         return updated;
       })
     );
+
+    if (didLikeNow) {
+      trackDailyChallengeProgress('challenge-feed-post', 1);
+    }
 
     if (updated) {
       await syncPostToSupabase(updated);
@@ -1497,6 +1504,7 @@ sb.from('profiles')
 
     setCommentInputs((prev) => ({ ...prev, [postId]: '' }));
     setOpenCommentsPostId(postId);
+    trackDailyChallengeProgress('challenge-feed-post', 1);
 
     if (updated) {
       await syncPostToSupabase(updated);
@@ -1564,7 +1572,6 @@ sb.from('profiles')
     window.open('https://www.instagram.com/', '_blank', 'noopener,noreferrer');
   };
 
-  // Monta lista de perfis a partir de profiles (Supabase), posts, comunidades e curtidas
   const discoveredMembers: SuggestedMember[] = (() => {
     const map = new Map<string, SuggestedMember>();
 
@@ -1718,7 +1725,6 @@ sb.from('profiles')
         </div>
       </div>
 
-      {/* PAINEL DE NOTIFICAÇÕES E AUTORIZAÇÃO */}
       {showNotificationsPanel && (
         <div className="rounded-2xl border border-slate-200 bg-slate-50/90 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1828,7 +1834,6 @@ sb.from('profiles')
         </div>
       )}
 
-      {/* PESQUISA DE PESSOAS E SUGESTÕES PARA SEGUIR */}
       <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
@@ -1930,7 +1935,6 @@ sb.from('profiles')
         )}
       </div>
 
-      {/* BLOCO DE COMUNIDADES */}
       <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap">
@@ -2049,7 +2053,6 @@ sb.from('profiles')
         )}
       </div>
 
-      {/* FORMULÁRIO DE POSTAGEM */}
       <form
         onSubmit={handleCreatePost}
         className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 space-y-3"

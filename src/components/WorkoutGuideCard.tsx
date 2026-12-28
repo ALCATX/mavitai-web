@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { RegisteredProfileData } from '@/components/AuthModal';
+import { trackDailyChallengeProgress } from '@/components/DailyChallengesCard';
 
 interface ExerciseItem {
   id: string;
@@ -324,7 +325,6 @@ function MotionVideoStage3D({
       </div>
 
       <div className="relative h-52 w-full rounded-xl bg-gradient-to-b from-[#0e1b33] via-[#091224] to-[#050912] border border-emerald-500/20 flex items-center justify-center overflow-hidden">
-        {/* Glow ambiental 3D */}
         <div className="pointer-events-none absolute -top-10 left-1/2 -translate-x-1/2 h-28 w-56 rounded-full bg-emerald-500/15 blur-2xl" />
 
         <svg
@@ -347,7 +347,6 @@ function MotionVideoStage3D({
             </radialGradient>
           </defs>
 
-          {/* Piso em perspectiva 3D */}
           <polygon
             points="40,154 280,154 305,169 15,169"
             fill="#0f172a"
@@ -364,7 +363,6 @@ function MotionVideoStage3D({
             strokeWidth="2"
           />
 
-          {/* Sombra projetada no solo */}
           <ellipse
             cx={motionType === 'cardio' ? (phase === 0 ? 152 : 168) : 160}
             cy="158"
@@ -377,7 +375,6 @@ function MotionVideoStage3D({
 
           {motionType === 'cardio' && (
             <g style={easeStyle}>
-              {/* Perna traseira (profundidade) */}
               <polyline
                 points={
                   phase === 0
@@ -391,7 +388,6 @@ function MotionVideoStage3D({
                 strokeLinejoin="round"
                 style={easeStyle}
               />
-              {/* Braço traseiro */}
               <line
                 x1="160"
                 y1="58"
@@ -402,7 +398,6 @@ function MotionVideoStage3D({
                 strokeLinecap="round"
                 style={easeStyle}
               />
-              {/* Tronco 3D */}
               <line
                 x1={phase === 0 ? 162 : 166}
                 y1={phase === 0 ? 52 : 55}
@@ -413,7 +408,6 @@ function MotionVideoStage3D({
                 strokeLinecap="round"
                 style={easeStyle}
               />
-              {/* Perna frontal */}
               <polyline
                 points={
                   phase === 0
@@ -427,7 +421,6 @@ function MotionVideoStage3D({
                 strokeLinejoin="round"
                 style={easeStyle}
               />
-              {/* Braço frontal */}
               <line
                 x1={phase === 0 ? 162 : 166}
                 y1={phase === 0 ? 58 : 61}
@@ -438,7 +431,6 @@ function MotionVideoStage3D({
                 strokeLinecap="round"
                 style={easeStyle}
               />
-              {/* Cabeça 3D */}
               <circle
                 cx={phase === 0 ? 164 : 168}
                 cy={phase === 0 ? 35 : 38}
@@ -451,7 +443,6 @@ function MotionVideoStage3D({
 
           {motionType === 'squat' && (
             <g style={easeStyle}>
-              {/* Tronco inclinado levemente com equilíbrio */}
               <line
                 x1={phase === 0 ? 162 : 176}
                 y1={phase === 0 ? 48 : 82}
@@ -462,7 +453,6 @@ function MotionVideoStage3D({
                 strokeLinecap="round"
                 style={easeStyle}
               />
-              {/* Braços à frente para equilíbrio */}
               <line
                 x1={phase === 0 ? 162 : 176}
                 y1={phase === 0 ? 54 : 86}
@@ -473,7 +463,6 @@ function MotionVideoStage3D({
                 strokeLinecap="round"
                 style={easeStyle}
               />
-              {/* Pernas agachando */}
               <polyline
                 points={
                   phase === 0
@@ -487,7 +476,6 @@ function MotionVideoStage3D({
                 strokeLinejoin="round"
                 style={easeStyle}
               />
-              {/* Cabeça 3D */}
               <circle
                 cx={phase === 0 ? 165 : 181}
                 cy={phase === 0 ? 31 : 65}
@@ -505,7 +493,6 @@ function MotionVideoStage3D({
                 ...easeStyle,
               }}
             >
-              {/* Corpo alinhado em prancha/flexão */}
               <line
                 x1="215"
                 y1="96"
@@ -515,7 +502,6 @@ function MotionVideoStage3D({
                 strokeWidth="11"
                 strokeLinecap="round"
               />
-              {/* Braço de apoio */}
               <polyline
                 points={
                   phase === 0
@@ -529,7 +515,6 @@ function MotionVideoStage3D({
                 strokeLinejoin="round"
                 style={easeStyle}
               />
-              {/* Pernas */}
               <line
                 x1="105"
                 y1="112"
@@ -539,7 +524,6 @@ function MotionVideoStage3D({
                 strokeWidth="9"
                 strokeLinecap="round"
               />
-              {/* Cabeça 3D */}
               <circle cx="228" cy="88" r="11" fill="url(#head3d)" />
             </g>
           )}
@@ -551,7 +535,6 @@ function MotionVideoStage3D({
                 ...easeStyle,
               }}
             >
-              {/* Tronco estável */}
               <line
                 x1="212"
                 y1="104"
@@ -561,7 +544,6 @@ function MotionVideoStage3D({
                 strokeWidth="11"
                 strokeLinecap="round"
               />
-              {/* Antebraço apoiado */}
               <polyline
                 points="198,106 196,132 216,152"
                 fill="none"
@@ -570,7 +552,6 @@ function MotionVideoStage3D({
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
-              {/* Pernas */}
               <line
                 x1="108"
                 y1="114"
@@ -580,7 +561,6 @@ function MotionVideoStage3D({
                 strokeWidth="9"
                 strokeLinecap="round"
               />
-              {/* Cabeça 3D */}
               <circle cx="225" cy="98" r="11" fill="url(#head3d)" />
             </g>
           )}
@@ -733,6 +713,7 @@ export default function WorkoutGuideCard({
     const earned = onEarnMavicoins(15);
     if (earned) {
       setWorkoutClaimedToday(true);
+      trackDailyChallengeProgress('challenge-workout-session', 1);
       setFeedbackMessage(
         'Treino concluído! +15 Mavicoins adicionados ao seu saldo.'
       );

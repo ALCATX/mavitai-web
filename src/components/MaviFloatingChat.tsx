@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { RegisteredProfileData } from '@/components/AuthModal';
 import { getSupabaseClient } from '@/lib/supabase';
+import { trackDailyChallengeProgress } from '@/components/DailyChallengesCard';
 
 interface ChatMessage {
   id: string;
@@ -121,6 +122,7 @@ export default function MaviFloatingChat({
     setMessages(nextHistory);
     setInputText('');
     setIsSending(true);
+    trackDailyChallengeProgress('challenge-mavi-checkin', 1);
 
     try {
       const response = await fetch('/api/mavi-chat', {

@@ -17,6 +17,7 @@ import {
   Scale,
   Utensils,
 } from 'lucide-react';
+import { trackDailyChallengeProgress } from '@/components/DailyChallengesCard';
 
 export interface MealSharePayload {
   dishName: string;
@@ -476,6 +477,7 @@ export default function ScannerFittModal({
       };
 
       setResult(normalized);
+      trackDailyChallengeProgress('challenge-hydration-meal', 1);
 
       const rendered = await renderMealCardCanvas(imageBase64, normalized, {
         withWatermark: true,

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import { trackDailyChallengeProgress } from '@/components/DailyChallengesCard';
 
 interface CorridaCardProps {
   onEarnMavicoins: (amount: number) => void;
@@ -50,6 +51,17 @@ const CONFIG_MODALIDADES: Record<
   },
 };
 
+function normalizarPeso(valor: string | number, fallback = 70): number {
+  const numero =
+    typeof valor === 'number'
+      ? valor
+      : parseFloat(String(valor).replace(',', '.').trim());
+  if (!Number.isFinite(numero) || numero <= 0) {
+    return fallback;
+  }
+  return Math.min(250, Math.max(30, Number(numero.toFixed(1))));
+}
+
 // Cálculo da distância entre duas coordenadas (Fórmula de Haversine em km)
 function calcularDistanciaKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371;
@@ -73,13 +85,19 @@ export default function CorridaCard({ onEarnMavicoins, userWeight }: CorridaCard
   const [distanciaGpsKm, setDistanciaGpsKm] = useState(0);
   const [distanciaIndoorInput, setDistanciaIndoorInput] = useState('');
   const [velocidadeMediaInput, setVelocidadeMediaInput] = useState('');
-  const [pesoKg, setPesoKg] = useState<number>(userWeight && userWeight > 0 ? userWeight : 70);
+
+  const pesoInicial = userWeight && userWeight > 0 ? normalizarPeso(userWeight) : 70;
+  const [pesoKg, setPesoKg] = useState<number>(pesoInicial);
+  const [pesoInput, setPesoInput] = useState<string>(String(pesoInicial));
 
   useEffect(() => {
     if (typeof userWeight === 'number' && userWeight > 0) {
-      setPesoKg(userWeight);
+      const validado = normalizarPeso(userWeight);
+      setPesoKg(validado);
+      setPesoInput(String(validado));
     }
   }, [userWeight]);
+
   const [erroGps, setErroGps] = useState<string | null>(null);
   const [ultimoResumo, setUltimoResumo] = useState<{
     atividade: string;
@@ -160,6 +178,22 @@ export default function CorridaCard({ onEarnMavicoins, userWeight }: CorridaCard
     return `${String(mins).padStart(2, '0')}:${String(segs).padStart(2, '0')}`;
   };
 
+  const handlePesoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    setPesoInput(raw);
+
+    const parsed = parseFloat(raw.replace(',', '.').trim());
+    if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 250) {
+      setPesoKg(Number(parsed.toFixed(1)));
+    }
+  };
+
+  const handlePesoBlur = () => {
+    const validado = normalizarPeso(pesoInput, pesoKg || 70);
+    setPesoKg(validado);
+    setPesoInput(String(validado));
+  };
+
   // Cálculo da distância atual (GPS ou Indoor por km direto / velocidade média × tempo)
   const distanciaDigitada = Math.max(0, parseFloat(distanciaIndoorInput.replace(',', '.')) || 0);
   const velocidadeDigitada = Math.max(0, parseFloat(velocidadeMediaInput.replace(',', '.')) || 0);
@@ -204,6 +238,7 @@ export default function CorridaCard({ onEarnMavicoins, userWeight }: CorridaCard
 
     if (mvGanhos > 0) {
       onEarnMavicoins(mvGanhos);
+      trackDailyChallengeProgress('challenge-workout-session', 1);
     }
 
     setUltimoResumo({
@@ -284,12 +319,15 @@ export default function CorridaCard({ onEarnMavicoins, userWeight }: CorridaCard
           <p className="text-xs font-medium text-slate-500">Seu Peso (p/ cálculo)</p>
           <div className="flex items-center gap-1.5 mt-1">
             <input
-              type="number"
-              min={30}
-              max={250}
-              value={pesoKg}
-              onChange={(e) => setPesoKg(Math.max(30, Number(e.target.value) || 70))}
-              className="w-16 px-2 py-1 text-base font-bold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-500"
+              type="text"
+              inputMode="decimal"
+              value={pesoInput}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={handlePesoChange}
+              onBlur={handlePesoBlur}
+              placeholder="70"
+              aria-label="Seu peso em quilogramas"
+              className="w-20 px-2.5 py-1 text-base font-bold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-500"
             />
             <span className="text-sm font-semibold text-slate-600">kg</span>
           </div>

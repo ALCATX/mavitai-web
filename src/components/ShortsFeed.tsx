@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { getSupabaseClient } from '@/lib/supabase';
+import { trackDailyChallengeProgress } from '@/components/DailyChallengesCard';
 
 interface ReelCommentItem {
   id: string;
@@ -121,6 +122,7 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
   const [videoPlaybackError, setVideoPlaybackError] = useState<boolean>(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const watchedChallengeReelsRef = useRef<Set<string>>(new Set());
 
   const loadReels = async (preferredPostId?: string) => {
     const collected: ReelVideoItem[] = [];
@@ -204,13 +206,26 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
 
     if (!currentVideo) return;
 
+    let completedChallengeForReel = watchedChallengeReelsRef.current.has(currentVideo.id);
+
     const interval = setInterval(() => {
       setWatchProgress((prev) => {
         if (prev >= 100) {
           clearInterval(interval);
+          if (!completedChallengeForReel) {
+            completedChallengeForReel = true;
+            watchedChallengeReelsRef.current.add(currentVideo.id);
+            trackDailyChallengeProgress('challenge-feed-post', 1);
+          }
           return 100;
         }
-        return prev + 10;
+        const next = Math.min(100, prev + 10);
+        if (next >= 100 && !completedChallengeForReel) {
+          completedChallengeForReel = true;
+          watchedChallengeReelsRef.current.add(currentVideo.id);
+          trackDailyChallengeProgress('challenge-feed-post', 1);
+        }
+        return next;
       });
     }, 400);
 
@@ -251,6 +266,9 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
       ...prev,
       [id]: (prev[id] || 0) + (liked ? -1 : 1),
     }));
+    if (!liked) {
+      trackDailyChallengeProgress('challenge-feed-post', 1);
+    }
   };
 
   const handleAddComment = (e: React.FormEvent) => {
@@ -268,6 +286,7 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
       [currentVideo.id]: [...(prev[currentVideo.id] || []), entry],
     }));
     setCommentText('');
+    trackDailyChallengeProgress('challenge-feed-post', 1);
   };
 
   const handleShare = async () => {
@@ -275,6 +294,7 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
       ...prev,
       [currentVideo.id]: (prev[currentVideo.id] || 0) + 1,
     }));
+    trackDailyChallengeProgress('challenge-feed-post', 1);
     const url = typeof window !== 'undefined' ? window.location.href : 'https://mavitai.app';
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
