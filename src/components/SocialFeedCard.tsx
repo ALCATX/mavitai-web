@@ -795,24 +795,43 @@ export default function SocialFeedCard({
 
       const sb = getSupabaseClient();
       if (sb) {
-        const [{ data: dbPosts }, { data: dbCommunities }, { data: dbProfiles }] =
-          await Promise.all([
-            sb
-              .from('posts')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(100),
-            sb
-              .from('communities')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(100),
-            sb
-              .from('profiles')
-              .select('*')
-              .order('updated_at', { ascending: false })
-              .limit(150),
-          ]);
+        const [
+          { data: dbPosts },
+          { data: dbCommunities },
+          { data: dbProfiles },
+          { data: dbFollows },
+        ] = await Promise.all([
+          sb
+            .from('posts')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(100),
+          sb
+            .from('communities')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(100),
+          sb
+            .from('profiles')
+            .select('*')
+            .order('updated_at', { ascending: false })
+            .limit(150),
+          isAuthenticated && userName.trim()
+            ? sb
+                .from('follows')
+                .select('following_name')
+                .eq('follower_name', userName.trim())
+            : Promise.resolve({ data: null }),
+        ]);
+
+        if (active && Array.isArray(dbFollows)) {
+          const remoteFollowing = dbFollows
+            .map((row) =>
+              String((row as Record<string, unknown>).following_name || '').trim()
+            )
+            .filter(Boolean);
+          setFollowing(remoteFollowing);
+        }
 
         if (active && Array.isArray(dbPosts)) {
           const mapped = dbPosts
@@ -937,6 +956,13 @@ export default function SocialFeedCard({
               fetchRemoteData(false);
             }
           )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'follows' },
+            () => {
+              fetchRemoteData(false);
+            }
+          )
           .subscribe()
       : null;
 
@@ -951,7 +977,7 @@ export default function SocialFeedCard({
         sb.removeChannel(channel);
       }
     };
-  }, [currentUser]);
+  }, [currentUser, isAuthenticated, userName]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -1188,15 +1214,35 @@ export default function SocialFeedCard({
     }
   };
 
-  const handleToggleFollow = (targetName: string) => {
+  const handleToggleFollow = async (targetName: string) => {
     if (!ensureAuth('seguir membros da comunidade')) return;
     const clean = targetName.trim();
-    if (!clean || clean === currentUser) return;
-    setFollowing((prev) =>
-      prev.includes(clean)
-        ? prev.filter((item) => item !== clean)
-        : [...prev, clean]
-    );
+    const actor = userName.trim();
+    if (!clean || !actor || clean === actor) return;
+
+    const isCurrentlyFollowing = following.includes(clean);
+    const nextFollowing = isCurrentlyFollowing
+      ? following.filter((item) => item !== clean)
+      : Array.from(new Set([...following, clean]));
+
+    setFollowing(nextFollowing);
+
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    if (isCurrentlyFollowing) {
+      await sb
+        .from('follows')
+        .delete()
+        .eq('follower_name', actor)
+        .eq('following_name', clean);
+    } else {
+      await sb.from('follows').upsert({
+        id: `${actor}__${clean}`,
+        follower_name: actor,
+        following_name: clean,
+      });
+    }
   };
 
   const handleStartCamera = async () => {

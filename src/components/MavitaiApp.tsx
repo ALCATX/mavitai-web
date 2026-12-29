@@ -382,10 +382,71 @@ export function FittarApp() {
     };
   }, [searchQuery]);
 
-  const handleToggleFollowUser = (key: string) => {
+  // Carrega quem o usuário autenticado segue na tabela public.follows
+  useEffect(() => {
+    const current = userName.trim();
+    if (!current) {
+      setFollowedHandles([]);
+      return;
+    }
+
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    let active = true;
+    sb.from("follows")
+      .select("following_name")
+      .eq("follower_name", current)
+      .then(({ data }) => {
+        if (!active || !Array.isArray(data)) return;
+        setFollowedHandles(
+          data
+            .map((row) =>
+              String((row as Record<string, unknown>).following_name || "").trim()
+            )
+            .filter(Boolean)
+        );
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [userName]);
+
+  const handleToggleFollowUser = async (key: string) => {
+    const current = userName.trim();
+    if (!current) {
+      setAuthNotice("Entre ou crie uma conta para seguir outros usuários.");
+      setIsAuthModalOpen(true);
+      return;
+    }
+
+    const cleanTarget = key.trim();
+    if (!cleanTarget || cleanTarget === current) return;
+
+    const isFollowing = followedHandles.includes(cleanTarget);
     setFollowedHandles((prev) =>
-      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
+      isFollowing
+        ? prev.filter((item) => item !== cleanTarget)
+        : Array.from(new Set([...prev, cleanTarget]))
     );
+
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    if (isFollowing) {
+      await sb
+        .from("follows")
+        .delete()
+        .eq("follower_name", current)
+        .eq("following_name", cleanTarget);
+    } else {
+      await sb.from("follows").upsert({
+        id: `${current}__${cleanTarget}`,
+        follower_name: current,
+        following_name: cleanTarget,
+      });
+    }
   };
 
   const handleDailyCheckin = () => {
