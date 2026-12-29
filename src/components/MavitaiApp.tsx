@@ -79,6 +79,24 @@ interface FoundProfileUser {
   badge: string;
 }
 
+function buildProfileSlug(name: string): string {
+  const base = name
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+  return base || "atleta_mavitai";
+}
+
+function normalizePlan(raw: unknown): PlanType {
+  const val = String(raw || "").trim().toUpperCase();
+  if (val === "BASIC" || val === "BÁSICO" || val === "BASICO") return "BASIC";
+  if (val === "DIAMOND" || val === "DIAMANTE") return "DIAMOND";
+  return "FREE";
+}
+
 export function FittarApp() {
   // Estado do Usuário e Gamificação
   const [userPlan, setUserPlan] = useState<PlanType>("FREE");
@@ -89,6 +107,7 @@ export function FittarApp() {
   const [userName, setUserName] = useState<string>("");
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | undefined>(undefined);
+  const [profileStatsHydrated, setProfileStatsHydrated] = useState<boolean>(false);
 
   const isAuthenticated = userName.trim().length > 0;
   const { remainingSeconds, isTrialExpired } = useGuestTrial(isAuthenticated);
@@ -182,6 +201,79 @@ export function FittarApp() {
     setAuthNotice("O tempo de visitante acabou. Entre ou crie uma conta para continuar.");
     setIsAuthModalOpen(true);
   }, [authBlocking]);
+
+  // Carrega mavicoins, streak_days e plan salvos em public.profiles ao autenticar
+  useEffect(() => {
+    const clean = userName.trim();
+    if (!clean) {
+      setProfileStatsHydrated(false);
+      return;
+    }
+
+    const sb = getSupabaseClient();
+    if (!sb) {
+      setProfileStatsHydrated(true);
+      return;
+    }
+
+    let active = true;
+    setProfileStatsHydrated(false);
+
+    const slug = buildProfileSlug(clean);
+    sb.from("profiles")
+      .select("mavicoins, streak_days, plan")
+      .or(`id.eq.${slug},full_name.ilike.${clean}`)
+      .limit(1)
+      .then(({ data }) => {
+        if (!active) return;
+        const row = Array.isArray(data) && data.length > 0
+          ? (data[0] as Record<string, unknown>)
+          : null;
+
+        if (row) {
+          if (typeof row.mavicoins === "number" && !Number.isNaN(row.mavicoins)) {
+            setFitcoins(row.mavicoins);
+          }
+          if (typeof row.streak_days === "number" && !Number.isNaN(row.streak_days)) {
+            setStreakDays(row.streak_days);
+          }
+          if (typeof row.plan === "string" && row.plan.trim()) {
+            setUserPlan(normalizePlan(row.plan));
+          }
+        }
+        setProfileStatsHydrated(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [userName]);
+
+  // Persiste mavicoins, streak_days e plan na tabela public.profiles para o usuário autenticado
+  useEffect(() => {
+    const clean = userName.trim();
+    if (!clean || !profileStatsHydrated) return;
+
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    const slug = buildProfileSlug(clean);
+    sb.from("profiles")
+      .upsert({
+        id: slug,
+        full_name: clean,
+        username: slug,
+        mavicoins,
+        streak_days: streakDays,
+        plan: userPlan,
+        updated_at: new Date().toISOString(),
+      })
+      .then(({ error }) => {
+        if (error) {
+          console.warn("[profiles stats sync]:", error.message);
+        }
+      });
+  }, [userName, profileStatsHydrated, mavicoins, streakDays, userPlan]);
 
   const requestMavicoins = (amount: number) => {
     if (!isAuthenticated) {
