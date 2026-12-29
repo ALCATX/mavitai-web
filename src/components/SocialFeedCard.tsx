@@ -21,6 +21,7 @@ import {
   Send,
   Share2,
   Sparkles,
+  Square,
   Trash2,
   UserCheck,
   UserPlus,
@@ -46,7 +47,7 @@ interface LiveGiftEntry {
   createdAt: string;
 }
 
-type PostMediaType = 'text_photo' | 'short_video' | 'live';
+type PostMediaType = 'text_photo' | 'short_video' | 'long_video' | 'live';
 
 interface SocialPost {
   id: string;
@@ -59,6 +60,7 @@ interface SocialPost {
   content: string;
   imageUrl?: string;
   videoUrl?: string;
+  videoDurationSec?: number;
   videoError?: boolean;
   liveTitle?: string;
   isLiveEnded?: boolean;
@@ -112,13 +114,14 @@ const FOLLOWING_STORAGE_KEY = 'mavitai_social_following_v1';
 const COMMUNITIES_STORAGE_KEY = 'mavitai_social_communities_v1';
 const NOTIF_PREFS_STORAGE_KEY = 'mavitai_social_notif_prefs_v1';
 const NOTIF_ITEMS_STORAGE_KEY = 'mavitai_social_notif_items_v1';
+const MAX_REEL_DURATION_SEC = 90;
 
 const PLATFORM_UPDATES: Array<{ id: string; title: string; detail: string }> = [
   {
     id: 'upd-feed-reels-2026',
     title: 'Feed, Comunidades e Reels conectados',
     detail:
-      'Agora você pode buscar atletas por nome ou @username, seguir perfis, receber avisos de publicações e abrir vídeos curtos no modo Reels.',
+      'Agora você pode buscar atletas por nome ou @username, seguir perfis, tirar fotos ou gravar vídeos direto pela câmera e abrir Reels de até 1 min 30 s.',
   },
 ];
 
@@ -147,6 +150,56 @@ function isExamplePost(post: SocialPost): boolean {
     return true;
   }
   return false;
+}
+
+function formatSeconds(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+function getYouTubeEmbedUrl(url?: string): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0];
+      return id ? `https://www.youtube.com/embed/${id}` : null;
+    }
+    if (host === 'youtube.com' || host === 'm.youtube.com') {
+      if (parsed.pathname.startsWith('/embed/')) {
+        return `https://www.youtube.com${parsed.pathname}`;
+      }
+      if (parsed.pathname.startsWith('/shorts/')) {
+        const id = parsed.pathname.split('/')[2];
+        return id ? `https://www.youtube.com/embed/${id}` : null;
+      }
+      const id = parsed.searchParams.get('v');
+      return id ? `https://www.youtube.com/embed/${id}` : null;
+    }
+  } catch {}
+  return null;
+}
+
+function getVideoDuration(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const tempUrl = URL.createObjectURL(file);
+    const el = document.createElement('video');
+    el.preload = 'metadata';
+    const cleanup = () => URL.revokeObjectURL(tempUrl);
+    el.onloadedmetadata = () => {
+      const dur = Number.isFinite(el.duration) ? el.duration : 0;
+      cleanup();
+      resolve(dur);
+    };
+    el.onerror = () => {
+      cleanup();
+      resolve(0);
+    };
+    el.src = tempUrl;
+  });
 }
 
 function buildProfileSlug(name: string, username?: string): string {
@@ -200,7 +253,9 @@ function mapDbRowToPost(
         ? row.category
         : 'Treino',
     mediaType:
-      row.media_type === 'short_video' || row.media_type === 'live'
+      row.media_type === 'short_video' ||
+      row.media_type === 'long_video' ||
+      row.media_type === 'live'
         ? row.media_type
         : 'text_photo',
     content: String(row.content || ''),
@@ -472,10 +527,14 @@ export default function SocialFeedCard({
     undefined
   );
   const [videoUrl, setVideoUrl] = useState<string | undefined>(undefined);
+  const [videoDurationSec, setVideoDurationSec] = useState<number | undefined>(
+    undefined
+  );
   const [videoLinkInput, setVideoLinkInput] = useState<string>('');
   const [liveTitle, setLiveTitle] = useState<string>('');
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  // Câmera para live
   const [liveStream, setLiveStream] = useState<MediaStream | null>(null);
   const [isCameraLoading, setIsCameraLoading] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -483,6 +542,18 @@ export default function SocialFeedCard({
     useState<boolean>(false);
   const composerVideoRef = useRef<HTMLVideoElement | null>(null);
   const composerCameraBoxRef = useRef<HTMLDivElement | null>(null);
+
+  // Câmera para capturar foto / gravar vídeo curto ou longo
+  const [captureMode, setCaptureMode] = useState<'none' | 'photo' | 'video'>(
+    'none'
+  );
+  const [captureStream, setCaptureStream] = useState<MediaStream | null>(null);
+  const [isRecordingVideo, setIsRecordingVideo] = useState<boolean>(false);
+  const [recordingSeconds, setRecordingSeconds] = useState<number>(0);
+  const captureVideoRef = useRef<HTMLVideoElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const [commentInputs, setCommentInputs] = useState<Record<string, string>>(
     {}
@@ -539,6 +610,236 @@ export default function SocialFeedCard({
         }
       });
   }, [isAuthenticated, userName, userAvatar, userProfile?.username, userProfile?.goals]);
+
+  const stopCaptureCamera = () => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== 'inactive'
+    ) {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {}
+    }
+    if (captureStream) {
+      captureStream.getTracks().forEach((t) => t.stop());
+      setCaptureStream(null);
+    }
+    setIsRecordingVideo(false);
+    setRecordingSeconds(0);
+    setCaptureMode('none');
+  };
+
+  useEffect(() => {
+    const el = captureVideoRef.current;
+    if (!el) return;
+    el.srcObject = captureStream;
+  }, [captureStream, captureMode]);
+
+  useEffect(() => {
+    return () => {
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      if (captureStream) {
+        captureStream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, [captureStream]);
+
+  const handleOpenPhotoCamera = async () => {
+    if (!ensureAuth('tirar foto na câmera')) return;
+    stopCaptureCamera();
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      setFeedback('Seu navegador não suporta acesso direto à câmera.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+        audio: false,
+      });
+      setCaptureStream(stream);
+      setCaptureMode('photo');
+      setMediaType('text_photo');
+      setFeedback('Câmera pronta. Clique em "Capturar Foto".');
+    } catch {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+        setCaptureStream(stream);
+        setCaptureMode('photo');
+        setMediaType('text_photo');
+        setFeedback('Câmera pronta. Clique em "Capturar Foto".');
+      } catch {
+        setFeedback(
+          'Permissão de câmera negada ou nenhuma câmera encontrada no dispositivo.'
+        );
+      }
+    }
+  };
+
+  const handleTakePhotoFromCamera = () => {
+    const video = captureVideoRef.current;
+    if (!video || !captureStream) return;
+    const width = video.videoWidth || 1280;
+    const height = video.videoHeight || 720;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    setImagePreview(dataUrl);
+    setVideoUrl(undefined);
+    setVideoDurationSec(undefined);
+    stopCaptureCamera();
+    setFeedback('Foto capturada da câmera e pronta para publicar!');
+  };
+
+  const handleOpenVideoCamera = async () => {
+    if (!ensureAuth('gravar vídeo na câmera')) return;
+    stopCaptureCamera();
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      setFeedback('Seu navegador não suporta acesso direto à câmera.');
+      return;
+    }
+
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user' },
+          audio: true,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
+      setCaptureStream(stream);
+      setCaptureMode('video');
+      setFeedback(
+        mediaType === 'short_video'
+          ? 'Câmera pronta para Reel/Vídeo Curto (máx. 1 min 30 s).'
+          : 'Câmera pronta para gravar vídeo do feed.'
+      );
+    } catch {
+      setFeedback(
+        'Permissão de câmera negada ou nenhuma câmera encontrada no dispositivo.'
+      );
+    }
+  };
+
+  const handleStopRecordingVideo = () => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== 'inactive'
+    ) {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecordingVideo(false);
+  };
+
+  const handleStartRecordingVideo = () => {
+    if (!captureStream || isRecordingVideo) return;
+    if (typeof MediaRecorder === 'undefined') {
+      setFeedback('Seu navegador não suporta gravação de vídeo via câmera.');
+      return;
+    }
+
+    recordedChunksRef.current = [];
+    setRecordingSeconds(0);
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(captureStream, {
+        mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+          ? 'video/webm;codecs=vp8,opus'
+          : 'video/webm',
+      });
+    } catch {
+      recorder = new MediaRecorder(captureStream);
+    }
+
+    const startTime = Date.now();
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        recordedChunksRef.current.push(event.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startTime) / 1000));
+      const blob = new Blob(recordedChunksRef.current, {
+        type: recorder.mimeType || 'video/webm',
+      });
+      const maxPersistBytes = 8 * 1024 * 1024;
+      setVideoDurationSec(elapsedSec);
+      setImagePreview(undefined);
+
+      if (blob.size <= maxPersistBytes) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            setVideoUrl(reader.result);
+            setFeedback(
+              `Vídeo gravado (${formatSeconds(elapsedSec)}) e pronto para publicar!`
+            );
+          }
+        };
+        reader.readAsDataURL(blob);
+      } else {
+        const objectUrl = URL.createObjectURL(blob);
+        setVideoUrl(objectUrl);
+        setFeedback(
+          `Vídeo gravado (${formatSeconds(elapsedSec)}) carregado para prévia.`
+        );
+      }
+
+      if (captureStream) {
+        captureStream.getTracks().forEach((t) => t.stop());
+        setCaptureStream(null);
+      }
+      setCaptureMode('none');
+      setRecordingSeconds(0);
+    };
+
+    mediaRecorderRef.current = recorder;
+    recorder.start(250);
+    setIsRecordingVideo(true);
+
+    recordingTimerRef.current = setInterval(() => {
+      const sec = Math.floor((Date.now() - startTime) / 1000);
+      setRecordingSeconds(sec);
+      if (mediaType === 'short_video' && sec >= MAX_REEL_DURATION_SEC) {
+        handleStopRecordingVideo();
+        setFeedback(
+          'Limite de 1 min 30 s atingido para Reels/Vídeo Curto. Gravação encerrada automaticamente.'
+        );
+      }
+    }, 500);
+  };
 
   const triggerSystemNotification = (title: string, body: string) => {
     if (
@@ -1306,15 +1607,19 @@ export default function SocialFeedCard({
       if (typeof reader.result === 'string') {
         setImagePreview(reader.result);
         setVideoUrl(undefined);
+        setVideoDurationSec(undefined);
         setMediaType('text_photo');
+        stopCaptureCamera();
         setFeedback(null);
       }
     };
     reader.readAsDataURL(file);
   };
 
-  const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!ensureAuth('enviar vídeo curto')) return;
+  const handleVideoFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    if (!ensureAuth('enviar vídeo')) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -1323,11 +1628,45 @@ export default function SocialFeedCard({
       return;
     }
 
+    stopCaptureCamera();
+    const duration = await getVideoDuration(file);
+    let targetType: PostMediaType = mediaType === 'long_video' ? 'long_video' : 'short_video';
+
+    if (targetType === 'short_video' && duration > MAX_REEL_DURATION_SEC) {
+      targetType = 'long_video';
+      setMediaType('long_video');
+      setFeedback(
+        `Este vídeo tem ${formatSeconds(duration)} (acima de 1 min 30 s). Ele foi ajustado para "Vídeo (Feed)" automaticamente.`
+      );
+    }
+
+    setVideoDurationSec(duration || undefined);
+    setImagePreview(undefined);
+
+    const maxPersistBytes = 8 * 1024 * 1024;
+    if (file.size <= maxPersistBytes) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setVideoUrl(reader.result);
+          if (!(targetType === 'long_video' && duration > MAX_REEL_DURATION_SEC)) {
+            setFeedback(
+              `Vídeo "${file.name}"${duration ? ` (${formatSeconds(duration)})` : ''} carregado e pronto para publicar.`
+            );
+          }
+        }
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
     const objectUrl = URL.createObjectURL(file);
     setVideoUrl(objectUrl);
-    setImagePreview(undefined);
-    setMediaType('short_video');
-    setFeedback(`Vídeo "${file.name}" carregado e pronto para reproduzir.`);
+    if (!(targetType === 'long_video' && duration > MAX_REEL_DURATION_SEC)) {
+      setFeedback(
+        `Vídeo "${file.name}" carregado para prévia (para aparecer no Mavitai Shorts após recarregar, use um link direto ou vídeo de até 8 MB).`
+      );
+    }
   };
 
   const handleApplyVideoLink = () => {
@@ -1336,8 +1675,13 @@ export default function SocialFeedCard({
     if (!cleanUrl) return;
     setVideoUrl(cleanUrl);
     setImagePreview(undefined);
-    setMediaType('short_video');
-    setFeedback('Link de vídeo anexado à publicação.');
+    setVideoDurationSec(undefined);
+    stopCaptureCamera();
+    setFeedback(
+      getYouTubeEmbedUrl(cleanUrl)
+        ? 'Link do YouTube anexado e convertido para player incorporado.'
+        : 'Link de vídeo anexado à publicação.'
+    );
   };
 
   const handleCreatePost = async (e: React.FormEvent) => {
@@ -1350,19 +1694,23 @@ export default function SocialFeedCard({
       setFeedback('Ative a câmera ou informe um título para iniciar a live.');
       return;
     }
-    if (mediaType === 'short_video' && !videoUrl && !text) {
-      setFeedback('Anexe um vídeo curto, cole um link ou escreva uma legenda.');
+    if (
+      (mediaType === 'short_video' || mediaType === 'long_video') &&
+      !videoUrl &&
+      !text
+    ) {
+      setFeedback('Anexe/grave um vídeo, cole um link ou escreva uma legenda.');
       return;
     }
     if (mediaType === 'text_photo' && !text && !imagePreview) {
-      setFeedback('Escreva uma mensagem ou escolha uma foto para publicar.');
+      setFeedback('Escreva uma mensagem ou escolha/tire uma foto para publicar.');
       return;
     }
 
     const rewardAmount =
       mediaType === 'live'
         ? 5
-        : mediaType === 'short_video'
+        : mediaType === 'short_video' || mediaType === 'long_video'
           ? 4
           : imagePreview
             ? 2
@@ -1378,6 +1726,8 @@ export default function SocialFeedCard({
       (c) => c.id === selectedPostCommunityId
     );
 
+    const isVideo = mediaType === 'short_video' || mediaType === 'long_video';
+
     const createdPost: SocialPost = {
       id: `post-${nowMs}`,
       author: currentUser,
@@ -1392,9 +1742,12 @@ export default function SocialFeedCard({
           ? 'Transmissão ao vivo iniciada no feed.'
           : mediaType === 'short_video'
             ? 'Vídeo curto publicado no feed.'
-            : 'Publicação compartilhada no feed.'),
+            : mediaType === 'long_video'
+              ? 'Vídeo publicado no feed.'
+              : 'Publicação compartilhada no feed.'),
       imageUrl: mediaType === 'text_photo' ? imagePreview : undefined,
-      videoUrl: mediaType === 'short_video' ? videoUrl : undefined,
+      videoUrl: isVideo ? videoUrl : undefined,
+      videoDurationSec: isVideo ? videoDurationSec : undefined,
       videoError: false,
       liveTitle:
         mediaType === 'live'
@@ -1416,9 +1769,27 @@ export default function SocialFeedCard({
     setNewContent('');
     setImagePreview(undefined);
     setVideoUrl(undefined);
+    setVideoDurationSec(undefined);
     setVideoLinkInput('');
     setLiveTitle('');
     setIsComposerCameraFullscreen(false);
+    stopCaptureCamera();
+
+    if (createdPost.mediaType === 'short_video' && createdPost.videoUrl) {
+      try {
+        sessionStorage.setItem('mavitai_selected_reel_post_id', createdPost.id);
+      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('mavitai:open-reels', {
+          detail: {
+            postId: createdPost.id,
+            videoUrl: createdPost.videoUrl,
+            author: createdPost.author,
+            content: createdPost.content,
+          },
+        })
+      );
+    }
 
     trackDailyChallengeProgress('challenge-feed-post', 1);
     if (newCategory === 'Treino') {
@@ -1763,6 +2134,8 @@ export default function SocialFeedCard({
     userProfile?.privacy?.showBirthday !== false &&
     isBirthdayToday(userProfile?.birthDate);
 
+  const previewYouTubeEmbed = getYouTubeEmbedUrl(videoUrl);
+
   return (
     <section className="max-w-6xl mx-auto my-10 bg-white rounded-2xl p-6 border border-slate-200 space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
@@ -1772,7 +2145,7 @@ export default function SocialFeedCard({
             Feed e Comunidades Mavitai
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Encontre pessoas, siga perfis, receba notificações autorizadas, publique fotos, vídeos curtos e lives.
+            Escolha da galeria ou capture na câmera. Reels / vídeos curtos aceitam até 1 min 30 s; vídeos maiores vão para o Feed.
           </p>
         </div>
 
@@ -2138,7 +2511,8 @@ export default function SocialFeedCard({
             {(
               [
                 { id: 'text_photo', label: 'Foto / Texto', icon: Camera },
-                { id: 'short_video', label: 'Vídeo Curto / Reel', icon: Video },
+                { id: 'short_video', label: 'Reel (até 1:30)', icon: Film },
+                { id: 'long_video', label: 'Vídeo (Feed)', icon: Video },
                 { id: 'live', label: 'Iniciar Live', icon: Radio },
               ] as const
             ).map((typeItem) => {
@@ -2149,6 +2523,7 @@ export default function SocialFeedCard({
                   type="button"
                   onClick={() => {
                     setMediaType(typeItem.id);
+                    stopCaptureCamera();
                     setFeedback(null);
                   }}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
@@ -2305,30 +2680,110 @@ export default function SocialFeedCard({
             mediaType === 'live'
               ? 'Sobre o que vai ser a sua live?'
               : mediaType === 'short_video'
-                ? 'Descreva o vídeo curto / Reel ou a execução exibida...'
-                : 'Como foi seu treino, sua refeição ou sua vitória de hoje?'
+                ? 'Descreva seu Reel / vídeo curto (máx. 1 min 30 s)...'
+                : mediaType === 'long_video'
+                  ? 'Descreva seu vídeo completo para o Feed...'
+                  : 'Como foi seu treino, sua refeição ou sua vitória de hoje?'
           }
           className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
         />
 
+        {captureMode !== 'none' && captureStream && (
+          <div className="rounded-xl border border-emerald-500/40 bg-slate-950 text-white p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-emerald-300">
+                {captureMode === 'photo'
+                  ? 'Câmera Aberta — Foto'
+                  : isRecordingVideo
+                    ? `Gravando Vídeo • ${formatSeconds(recordingSeconds)}${
+                        mediaType === 'short_video'
+                          ? ` / ${formatSeconds(MAX_REEL_DURATION_SEC)}`
+                          : ''
+                      }`
+                    : 'Câmera Aberta — Vídeo'}
+              </span>
+
+              <div className="flex items-center gap-2">
+                {captureMode === 'photo' ? (
+                  <button
+                    type="button"
+                    onClick={handleTakePhotoFromCamera}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Capturar Foto</span>
+                  </button>
+                ) : isRecordingVideo ? (
+                  <button
+                    type="button"
+                    onClick={handleStopRecordingVideo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold cursor-pointer"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-white" />
+                    <span>Parar Gravação</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartRecordingVideo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold cursor-pointer"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span>Iniciar Gravação</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={stopCaptureCamera}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-bold cursor-pointer"
+                >
+                  <CameraOff className="w-3.5 h-3.5" />
+                  <span>Fechar</span>
+                </button>
+              </div>
+            </div>
+
+            <video
+              ref={captureVideoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full max-h-72 rounded-xl bg-black object-cover"
+            />
+          </div>
+        )}
+
         {mediaType === 'text_photo' && (
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 px-3 py-2 rounded-xl cursor-pointer transition">
-              <Camera className="w-4 h-4 text-emerald-600" />
-              <span>Escolher Foto</span>
-              <input
-                type="file"
-                accept="image/*"
-                onChange={handleImageFileChange}
-                className="hidden"
-              />
-            </label>
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 px-3 py-2 rounded-xl cursor-pointer transition">
+                <Camera className="w-4 h-4 text-emerald-600" />
+                <span>Escolher na Galeria</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleImageFileChange}
+                  className="hidden"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={handleOpenPhotoCamera}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 px-3 py-2 rounded-xl cursor-pointer transition"
+              >
+                <Camera className="w-4 h-4" />
+                <span>Tirar Foto na Câmera</span>
+              </button>
+            </div>
+
             {imagePreview && (
               <div className="flex items-center gap-3">
                 <img
                   src={imagePreview}
                   alt="Prévia da postagem"
-                  className="h-20 rounded-xl border border-slate-200 object-cover"
+                  className="h-24 rounded-xl border border-slate-200 object-cover"
                 />
                 <button
                   type="button"
@@ -2342,12 +2797,18 @@ export default function SocialFeedCard({
           </div>
         )}
 
-        {mediaType === 'short_video' && (
-          <div className="space-y-2">
+        {(mediaType === 'short_video' || mediaType === 'long_video') && (
+          <div className="space-y-2.5">
+            <p className="text-[11px] font-semibold text-slate-600">
+              {mediaType === 'short_video'
+                ? 'Reel / Vídeo Curto: máximo de 1 min 30 s (vídeos maiores vão automaticamente para "Vídeo (Feed)").'
+                : 'Vídeo para o Feed: ideal para vídeos maiores acima de 1 min 30 s.'}
+            </p>
+
             <div className="flex flex-wrap items-center gap-2">
               <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 px-3 py-2 rounded-xl cursor-pointer transition">
                 <Video className="w-4 h-4 text-emerald-600" />
-                <span>Enviar Vídeo Curto</span>
+                <span>Escolher na Galeria</span>
                 <input
                   type="file"
                   accept="video/*"
@@ -2356,11 +2817,20 @@ export default function SocialFeedCard({
                 />
               </label>
 
+              <button
+                type="button"
+                onClick={handleOpenVideoCamera}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 px-3 py-2 rounded-xl cursor-pointer transition"
+              >
+                <Camera className="w-4 h-4" />
+                <span>Gravar na Câmera</span>
+              </button>
+
               <input
                 type="url"
                 value={videoLinkInput}
                 onChange={(e) => setVideoLinkInput(e.target.value)}
-                placeholder="Ou cole a URL de um vídeo (.mp4 / .webm)"
+                placeholder="Ou cole a URL (.mp4 / .webm / YouTube)"
                 className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
               />
               <button
@@ -2374,19 +2844,39 @@ export default function SocialFeedCard({
 
             {videoUrl && (
               <div className="space-y-1.5">
-                <video
-                  src={videoUrl}
-                  controls
-                  playsInline
-                  className="w-full max-h-64 rounded-xl border border-slate-200 bg-black"
-                />
-                <button
-                  type="button"
-                  onClick={() => setVideoUrl(undefined)}
-                  className="text-xs font-bold text-rose-600 hover:underline cursor-pointer"
-                >
-                  Remover vídeo
-                </button>
+                {previewYouTubeEmbed ? (
+                  <iframe
+                    src={previewYouTubeEmbed}
+                    title="Prévia do vídeo"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    className="w-full aspect-video max-h-64 rounded-xl border border-slate-200 bg-black"
+                  />
+                ) : (
+                  <video
+                    src={videoUrl}
+                    controls
+                    playsInline
+                    className="w-full max-h-64 rounded-xl border border-slate-200 bg-black"
+                  />
+                )}
+                <div className="flex items-center gap-3">
+                  {videoDurationSec ? (
+                    <span className="text-[11px] font-bold text-slate-600">
+                      Duração: {formatSeconds(videoDurationSec)}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVideoUrl(undefined);
+                      setVideoDurationSec(undefined);
+                    }}
+                    className="text-xs font-bold text-rose-600 hover:underline cursor-pointer"
+                  >
+                    Remover vídeo
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -2421,8 +2911,10 @@ export default function SocialFeedCard({
             {mediaType === 'live'
               ? 'Publicar Live no Feed'
               : mediaType === 'short_video'
-                ? 'Publicar Vídeo Curto / Reel'
-                : 'Publicar no Feed'}
+                ? 'Publicar Reel (até 1:30)'
+                : mediaType === 'long_video'
+                  ? 'Publicar Vídeo no Feed'
+                  : 'Publicar no Feed'}
           </button>
         </div>
       </form>
@@ -2432,7 +2924,8 @@ export default function SocialFeedCard({
           [
             { id: 'all', label: 'Tudo' },
             { id: 'text_photo', label: 'Fotos & Posts' },
-            { id: 'short_video', label: 'Vídeos Curtos / Reels' },
+            { id: 'short_video', label: 'Reels / Vídeos Curtos' },
+            { id: 'long_video', label: 'Vídeos do Feed' },
             { id: 'live', label: 'Lives' },
           ] as const
         ).map((tab) => (
@@ -2471,6 +2964,7 @@ export default function SocialFeedCard({
               post.author === currentUser
                 ? userAvatar || post.authorAvatar
                 : post.authorAvatar;
+            const ytEmbed = getYouTubeEmbedUrl(post.videoUrl);
 
             return (
               <article
@@ -2529,6 +3023,17 @@ export default function SocialFeedCard({
                         {post.mediaType === 'short_video' && (
                           <span className="text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-full">
                             Reel / Vídeo Curto
+                            {post.videoDurationSec
+                              ? ` • ${formatSeconds(post.videoDurationSec)}`
+                              : ''}
+                          </span>
+                        )}
+                        {post.mediaType === 'long_video' && (
+                          <span className="text-[11px] font-bold bg-sky-50 text-sky-700 border border-sky-200 px-2 py-0.5 rounded-full">
+                            Vídeo do Feed
+                            {post.videoDurationSec
+                              ? ` • ${formatSeconds(post.videoDurationSec)}`
+                              : ''}
                           </span>
                         )}
                         {post.mediaType === 'live' && (
@@ -2613,34 +3118,46 @@ export default function SocialFeedCard({
                   </div>
                 )}
 
-                {post.mediaType === 'short_video' && post.videoUrl && (
-                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-black space-y-2 pb-2">
-                    {post.videoError ? (
-                      <div className="p-6 text-center text-xs text-slate-300">
-                        Não foi possível reproduzir este vídeo. Tente outro arquivo MP4/WEBM ou um link direto de vídeo.
-                      </div>
-                    ) : (
-                      <video
-                        src={post.videoUrl}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        onError={() => handleMarkVideoError(post.id)}
-                        className="w-full max-h-96 object-contain mx-auto"
-                      />
-                    )}
-                    <div className="px-3 flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenInReels(post)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer"
-                      >
-                        <Film className="w-3.5 h-3.5" />
-                        <span>Abrir em Reels</span>
-                      </button>
+                {(post.mediaType === 'short_video' ||
+                  post.mediaType === 'long_video') &&
+                  post.videoUrl && (
+                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-black space-y-2 pb-2">
+                      {ytEmbed ? (
+                        <iframe
+                          src={ytEmbed}
+                          title={`Vídeo de ${post.author}`}
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                          allowFullScreen
+                          className="w-full aspect-video max-h-96"
+                        />
+                      ) : post.videoError ? (
+                        <div className="p-6 text-center text-xs text-slate-300">
+                          Não foi possível reproduzir este vídeo. Tente outro arquivo MP4/WEBM ou um link direto de vídeo.
+                        </div>
+                      ) : (
+                        <video
+                          src={post.videoUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          onError={() => handleMarkVideoError(post.id)}
+                          className="w-full max-h-96 object-contain mx-auto"
+                        />
+                      )}
+                      {post.mediaType === 'short_video' && (
+                        <div className="px-3 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenInReels(post)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            <span>Abrir em Reels</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  )}
 
                 <div className="flex items-center gap-3 pt-2 border-t border-slate-100 text-xs flex-wrap">
                   <div className="inline-flex items-center gap-1">

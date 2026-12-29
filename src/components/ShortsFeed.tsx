@@ -39,6 +39,30 @@ function isBlockedExampleAuthor(name?: string): boolean {
   return EXAMPLE_AUTHORS.includes(norm);
 }
 
+function getYouTubeEmbedUrl(url?: string): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0];
+      return id ? `https://www.youtube.com/embed/${id}` : null;
+    }
+    if (host === 'youtube.com' || host === 'm.youtube.com') {
+      if (parsed.pathname.startsWith('/embed/')) {
+        return `https://www.youtube.com${parsed.pathname}`;
+      }
+      if (parsed.pathname.startsWith('/shorts/')) {
+        const id = parsed.pathname.split('/')[2];
+        return id ? `https://www.youtube.com/embed/${id}` : null;
+      }
+      const id = parsed.searchParams.get('v');
+      return id ? `https://www.youtube.com/embed/${id}` : null;
+    }
+  } catch {}
+  return null;
+}
+
 function isSupportedVideoUrl(url: string): boolean {
   const clean = url.trim();
   if (!clean || clean.startsWith('blob:')) return false;
@@ -138,7 +162,6 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
   const [videoPlaybackError, setVideoPlaybackError] = useState<boolean>(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
 
-  // Publicação rápida de Reel direto na seção
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
   const [newVideoUrl, setNewVideoUrl] = useState<string>(
     'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4'
@@ -149,6 +172,11 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const watchedChallengeReelsRef = useRef<Set<string>>(new Set());
+  const currentIndexRef = useRef<number>(0);
+
+  useEffect(() => {
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex]);
 
   const loadReels = async (preferredPostId?: string) => {
     const collected: ReelVideoItem[] = [];
@@ -198,7 +226,7 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
       if (foundIdx >= 0) {
         setCurrentIndex(foundIdx);
       }
-    } else if (collected.length > 0 && currentIndex >= collected.length) {
+    } else if (collected.length > 0 && currentIndexRef.current >= collected.length) {
       setCurrentIndex(0);
     }
   };
@@ -207,7 +235,8 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
     let targetId: string | undefined;
     if (typeof window !== 'undefined') {
       try {
-        targetId = sessionStorage.getItem('mavitai_selected_reel_post_id') || undefined;
+        targetId =
+          sessionStorage.getItem('mavitai_selected_reel_post_id') || undefined;
       } catch {}
     }
     loadReels(targetId);
@@ -240,27 +269,25 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
 
     if (!currentVideo) return;
 
-    let completedChallengeForReel = watchedChallengeReelsRef.current.has(currentVideo.id);
+    let completedChallengeForReel = watchedChallengeReelsRef.current.has(
+      currentVideo.id
+    );
+    let progressValue = 0;
 
     const interval = setInterval(() => {
-      setWatchProgress((prev) => {
-        if (prev >= 100) {
-          clearInterval(interval);
-          if (!completedChallengeForReel) {
-            completedChallengeForReel = true;
-            watchedChallengeReelsRef.current.add(currentVideo.id);
-            trackDailyChallengeProgress('challenge-feed-post', 1);
-          }
-          return 100;
-        }
-        const next = Math.min(100, prev + 10);
-        if (next >= 100 && !completedChallengeForReel) {
+      progressValue = Math.min(100, progressValue + 10);
+      setWatchProgress(progressValue);
+
+      if (progressValue >= 100) {
+        clearInterval(interval);
+        if (!completedChallengeForReel) {
           completedChallengeForReel = true;
           watchedChallengeReelsRef.current.add(currentVideo.id);
-          trackDailyChallengeProgress('challenge-feed-post', 1);
+          queueMicrotask(() => {
+            trackDailyChallengeProgress('challenge-feed-post', 1);
+          });
         }
-        return next;
-      });
+      }
     }, 400);
 
     return () => clearInterval(interval);
@@ -270,7 +297,9 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
     e.preventDefault();
     const cleanUrl = newVideoUrl.trim();
     if (!isSupportedVideoUrl(cleanUrl)) {
-      setShareToast('Informe uma URL de vídeo válida (https://... .mp4 / .webm).');
+      setShareToast(
+        'Informe uma URL de vídeo válida (https://... .mp4 / .webm / YouTube).'
+      );
       setTimeout(() => setShareToast(null), 2500);
       return;
     }
@@ -278,14 +307,18 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
     setIsPublishingReel(true);
     const newId = `reel-${Date.now()}`;
     const contentText =
-      newDescription.trim() || `Vídeo curto de ${newCategory.toLowerCase()} na Mavitai!`;
+      newDescription.trim() ||
+      `Vídeo curto de ${newCategory.toLowerCase()} na Mavitai!`;
 
     let authorName = 'Atleta Mavitai';
     try {
       const sessionRaw = localStorage.getItem('mavitai_user_session');
       if (sessionRaw) {
         const parsedSession = JSON.parse(sessionRaw);
-        if (typeof parsedSession.userName === 'string' && parsedSession.userName.trim()) {
+        if (
+          typeof parsedSession.userName === 'string' &&
+          parsedSession.userName.trim()
+        ) {
           authorName = parsedSession.userName.trim();
         }
       }
@@ -338,7 +371,7 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
 
   if (!currentVideo) {
     return (
-      <div className="w-full max-w-md mx-auto rounded-3xl border border-slate-200 bg-slate-50 p-6 text-center space-y-3">
+      <div className="w-full max-w-2xl mx-auto rounded-3xl border border-slate-200 bg-slate-50 p-6 text-center space-y-3">
         <p className="text-sm font-bold text-slate-900">
           Nenhum Reel / Vídeo Curto publicado ainda
         </p>
@@ -354,10 +387,13 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
         </button>
 
         {showCreateForm && (
-          <form onSubmit={handlePublishQuickReel} className="text-left space-y-2.5 pt-2 border-t border-slate-200">
+          <form
+            onSubmit={handlePublishQuickReel}
+            className="text-left space-y-2.5 pt-2 border-t border-slate-200"
+          >
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                URL do vídeo (.mp4 / .webm)
+                URL do vídeo (.mp4 / .webm / YouTube)
               </label>
               <input
                 type="text"
@@ -416,6 +452,7 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
     ...(localComments[currentVideo.id] || []),
   ];
   const totalShares = currentVideo.shares + (sharesCount[currentVideo.id] || 0);
+  const ytEmbedUrl = getYouTubeEmbedUrl(currentVideo.videoUrl);
 
   const handleClaimCoins = () => {
     if (!claimedRewards[currentVideo.id] && watchProgress >= 100) {
@@ -460,7 +497,8 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
       [currentVideo.id]: (prev[currentVideo.id] || 0) + 1,
     }));
     trackDailyChallengeProgress('challenge-feed-post', 1);
-    const url = typeof window !== 'undefined' ? window.location.href : 'https://mavitai.app';
+    const url =
+      typeof window !== 'undefined' ? window.location.href : 'https://mavitai.app';
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(`${currentVideo.description} ${url}`);
@@ -490,14 +528,16 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
       {showCreateForm && (
         <form
           onSubmit={handlePublishQuickReel}
-          className="w-full max-w-sm mx-auto rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5 text-slate-900 shadow-lg"
+          className="w-full max-w-xl mx-auto rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5 text-slate-900 shadow-lg"
         >
-          <p className="text-xs font-extrabold text-slate-900">Publicar Reel no Mavitai Shorts</p>
+          <p className="text-xs font-extrabold text-slate-900">
+            Publicar Reel no Mavitai Shorts
+          </p>
           <input
             type="text"
             value={newVideoUrl}
             onChange={(e) => setNewVideoUrl(e.target.value)}
-            placeholder="URL do vídeo (.mp4 / .webm)"
+            placeholder="URL do vídeo (.mp4 / .webm / YouTube)"
             className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
           />
           <div className="flex gap-2">
@@ -529,12 +569,21 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
         </form>
       )}
 
-      <div className="relative w-full max-w-sm mx-auto h-[620px] bg-black rounded-3xl overflow-hidden border-2 border-slate-800 shadow-2xl flex flex-col justify-between text-white">
-        {/* PLAYER DE VÍDEO REAL */}
+      <div className="relative w-full max-w-4xl mx-auto min-h-[420px] bg-black rounded-3xl overflow-hidden border-2 border-slate-800 shadow-2xl flex flex-col justify-between text-white">
+        {/* PLAYER DE VÍDEO HORIZONTAL */}
         <div
-          className={`absolute inset-0 bg-gradient-to-b ${currentVideo.videoBgColor} flex items-center justify-center`}
+          className={`relative w-full aspect-video max-h-[480px] bg-gradient-to-b ${currentVideo.videoBgColor} flex items-center justify-center`}
         >
-          {currentVideo.videoUrl && !videoPlaybackError ? (
+          {ytEmbedUrl ? (
+            <iframe
+              key={ytEmbedUrl}
+              src={ytEmbedUrl}
+              title={`Reel de ${currentVideo.author}`}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowFullScreen
+              className="w-full h-full"
+            />
+          ) : currentVideo.videoUrl && !videoPlaybackError ? (
             <video
               ref={videoRef}
               key={currentVideo.videoUrl}
@@ -554,102 +603,54 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
               </p>
             </div>
           )}
-        </div>
 
-        {/* TOP BAR: RECOMPENSA MV + NAVEGAÇÃO */}
-        <div className="relative z-10 p-4 flex justify-between items-center gap-2 bg-gradient-to-b from-black/80 to-transparent">
-          <div className="flex items-center gap-2 bg-slate-900/85 px-3 py-1.5 rounded-full border border-amber-500/40">
-            <span className="text-xs font-bold">🪙</span>
-            <div className="w-20 bg-white/20 h-2 rounded-full overflow-hidden">
-              <div
-                className="bg-emerald-500 h-full transition-all duration-300"
-                style={{ width: `${watchProgress}%` }}
-              />
+          {/* TOP BAR: RECOMPENSA MV + NAVEGAÇÃO */}
+          <div className="absolute top-0 inset-x-0 z-10 p-4 flex justify-between items-center gap-2 bg-gradient-to-b from-black/80 to-transparent">
+            <div className="flex items-center gap-2 bg-slate-900/85 px-3 py-1.5 rounded-full border border-amber-500/40">
+              <span className="text-xs font-bold">🪙</span>
+              <div className="w-20 bg-white/20 h-2 rounded-full overflow-hidden">
+                <div
+                  className="bg-emerald-500 h-full transition-all duration-300"
+                  style={{ width: `${watchProgress}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleClaimCoins}
+                disabled={watchProgress < 100 || claimedRewards[currentVideo.id]}
+                className={`text-xs px-2 py-1 rounded-full font-bold transition cursor-pointer ${
+                  claimedRewards[currentVideo.id]
+                    ? 'bg-slate-700 text-slate-300 cursor-not-allowed'
+                    : watchProgress === 100
+                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                      : 'bg-white/15 text-slate-300 opacity-60'
+                }`}
+              >
+                {claimedRewards[currentVideo.id]
+                  ? 'Coletado'
+                  : `+${currentVideo.mavicoinsReward} MV`}
+              </button>
             </div>
+
             <button
               type="button"
-              onClick={handleClaimCoins}
-              disabled={watchProgress < 100 || claimedRewards[currentVideo.id]}
-              className={`text-xs px-2 py-1 rounded-full font-bold transition cursor-pointer ${
-                claimedRewards[currentVideo.id]
-                  ? 'bg-slate-700 text-slate-300 cursor-not-allowed'
-                  : watchProgress === 100
-                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                    : 'bg-white/15 text-slate-300 opacity-60'
-              }`}
+              onClick={handleNext}
+              className="bg-white/15 hover:bg-white/25 text-xs text-white font-bold border border-white/20 px-3 py-1.5 rounded-full transition cursor-pointer"
             >
-              {claimedRewards[currentVideo.id]
-                ? 'Coletado'
-                : `+${currentVideo.mavicoinsReward} MV`}
+              Próximo ({currentIndex + 1}/{reels.length}) ➡️
             </button>
           </div>
-
-          <button
-            type="button"
-            onClick={handleNext}
-            className="bg-white/15 hover:bg-white/25 text-xs text-white font-bold border border-white/20 px-3 py-1.5 rounded-full transition cursor-pointer"
-          >
-            Próximo ({currentIndex + 1}/{reels.length}) ⬇️
-          </button>
-        </div>
-
-        {/* PAINEL LATERAL DE ENGAJAMENTO */}
-        <div className="relative z-10 p-4 flex flex-col justify-end items-end gap-4">
-          <button
-            type="button"
-            onClick={() => toggleLike(currentVideo.id)}
-            className="flex flex-col items-center gap-1 group cursor-pointer"
-          >
-            <div
-              className={`p-3 rounded-full border transition ${
-                isLiked[currentVideo.id]
-                  ? 'bg-rose-500/25 border-rose-500 text-rose-400'
-                  : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80'
-              }`}
-            >
-              ❤️
-            </div>
-            <span className="text-xs font-bold text-white drop-shadow">
-              {baseLikes}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowComments((prev) => !prev)}
-            className="flex flex-col items-center gap-1 group cursor-pointer"
-          >
-            <div className="p-3 rounded-full bg-black/60 border border-white/20 text-white group-hover:bg-black/80">
-              💬
-            </div>
-            <span className="text-xs font-bold text-white drop-shadow">
-              {allComments.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleShare}
-            className="flex flex-col items-center gap-1 group cursor-pointer"
-          >
-            <div className="p-3 rounded-full bg-black/60 border border-white/20 text-white group-hover:bg-black/80">
-              ↗️
-            </div>
-            <span className="text-xs font-bold text-white drop-shadow">
-              {totalShares}
-            </span>
-          </button>
         </div>
 
         {shareToast && (
-          <div className="relative z-10 mx-4 mb-2 rounded-xl bg-emerald-600 text-slate-950 text-xs font-bold px-3 py-1.5 text-center">
+          <div className="relative z-10 mx-4 my-2 rounded-xl bg-emerald-600 text-slate-950 text-xs font-bold px-3 py-1.5 text-center">
             {shareToast}
           </div>
         )}
 
         {/* GAVETA DE COMENTÁRIOS */}
         {showComments && (
-          <div className="relative z-10 mx-3 mb-2 rounded-2xl bg-slate-950/95 border border-white/15 p-3 space-y-2 max-h-44 overflow-y-auto">
+          <div className="relative z-10 mx-4 my-2 rounded-2xl bg-slate-950/95 border border-white/15 p-3 space-y-2 max-h-44 overflow-y-auto">
             <div className="flex items-center justify-between text-xs font-bold text-slate-200">
               <span>Comentários ({allComments.length})</span>
               <button
@@ -685,39 +686,74 @@ export default function ShortsFeed({ onEarnMavicoins }: ShortsFeedProps) {
           </div>
         )}
 
-        {/* RODAPÉ: AUTOR E DESCRIÇÃO */}
-        <div className="relative z-10 p-4 bg-gradient-to-t from-black via-black/75 to-transparent">
-          <div className="flex items-center gap-2.5 mb-2">
-            {currentVideo.avatarUrl ? (
-              <img
-                src={currentVideo.avatarUrl}
-                alt={currentVideo.author}
-                className="w-9 h-9 rounded-full object-cover border border-emerald-400/50"
-              />
-            ) : (
-              <div className="w-9 h-9 rounded-full bg-emerald-600/25 border border-emerald-400/50 text-emerald-300 font-black text-xs flex items-center justify-center">
-                {currentVideo.avatar}
+        {/* RODAPÉ HORIZONTAL: AUTOR, DESCRIÇÃO E AÇÕES */}
+        <div className="relative z-10 p-4 bg-gradient-to-t from-black via-black/90 to-slate-950 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-t border-white/10">
+          <div className="space-y-2 min-w-0">
+            <div className="flex items-center gap-2.5">
+              {currentVideo.avatarUrl ? (
+                <img
+                  src={currentVideo.avatarUrl}
+                  alt={currentVideo.author}
+                  className="w-9 h-9 rounded-full object-cover border border-emerald-400/50"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-emerald-600/25 border border-emerald-400/50 text-emerald-300 font-black text-xs flex items-center justify-center">
+                  {currentVideo.avatar}
+                </div>
+              )}
+              <div>
+                <h4 className="font-bold text-sm text-white">
+                  {currentVideo.author}
+                </h4>
+                <p className="text-xs text-emerald-400">{currentVideo.handle}</p>
               </div>
-            )}
-            <div>
-              <h4 className="font-bold text-sm text-white">
-                {currentVideo.author}
-              </h4>
-              <p className="text-xs text-emerald-400">{currentVideo.handle}</p>
+            </div>
+            <p className="text-xs text-slate-100 line-clamp-2">
+              {currentVideo.description}
+            </p>
+            <div className="flex gap-1 flex-wrap">
+              {currentVideo.tags.map((tag, idx) => (
+                <span
+                  key={idx}
+                  className="text-[10px] text-emerald-300 font-semibold bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded"
+                >
+                  {tag}
+                </span>
+              ))}
             </div>
           </div>
-          <p className="text-xs text-slate-100 line-clamp-2 mb-2">
-            {currentVideo.description}
-          </p>
-          <div className="flex gap-1 flex-wrap">
-            {currentVideo.tags.map((tag, idx) => (
-              <span
-                key={idx}
-                className="text-[10px] text-emerald-300 font-semibold bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded"
-              >
-                {tag}
-              </span>
-            ))}
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => toggleLike(currentVideo.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-full border text-xs font-bold transition cursor-pointer ${
+                isLiked[currentVideo.id]
+                  ? 'bg-rose-500/25 border-rose-500 text-rose-300'
+                  : 'bg-white/10 border-white/20 text-white hover:bg-white/20'
+              }`}
+            >
+              <span>❤️</span>
+              <span>{baseLikes}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowComments((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/10 border border-white/20 text-white hover:bg-white/20 text-xs font-bold transition cursor-pointer"
+            >
+              <span>💬</span>
+              <span>{allComments.length}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleShare}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/10 border border-white/20 text-white hover:bg-white/20 text-xs font-bold transition cursor-pointer"
+            >
+              <span>↗️</span>
+              <span>{totalShares}</span>
+            </button>
           </div>
         </div>
       </div>
