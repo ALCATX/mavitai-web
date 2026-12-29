@@ -533,7 +533,11 @@ export default function SocialFeedCard({
         goal: goalText,
         updated_at: new Date().toISOString(),
       })
-      .then(() => {});
+      .then(({ error }) => {
+        if (error) {
+          console.warn('[profiles upsert]:', error.message);
+        }
+      });
   }, [isAuthenticated, userName, userAvatar, userProfile?.username, userProfile?.goals]);
 
   const triggerSystemNotification = (title: string, body: string) => {
@@ -883,7 +887,7 @@ export default function SocialFeedCard({
               name: displayName,
               username:
                 typeof r.username === 'string' && r.username.trim()
-                  ? r.username.trim()
+                  ? r.username.trim().replace(/^@/, '')
                   : undefined,
               avatar:
                 typeof r.avatar_url === 'string'
@@ -979,7 +983,11 @@ export default function SocialFeedCard({
     }
 
     const sb = getSupabaseClient();
-    if (!sb) return;
+    if (!sb) {
+      setRemoteSearchResults([]);
+      setIsSearchingPeople(false);
+      return;
+    }
 
     let cancelled = false;
     setIsSearchingPeople(true);
@@ -987,45 +995,67 @@ export default function SocialFeedCard({
     const timer = setTimeout(async () => {
       try {
         const safeTerm = term.replace(/[%_,]/g, '');
-        const { data } = await sb
+        let rows: Array<Record<string, unknown>> = [];
+
+        const primary = await sb
           .from('profiles')
           .select('*')
-          .or(
-            `full_name.ilike.%${safeTerm}%,username.ilike.%${safeTerm}%,email.ilike.%${safeTerm}%`
-          )
+          .or(`full_name.ilike.%${safeTerm}%,username.ilike.%${safeTerm}%`)
           .limit(30);
+
+        if (!primary.error && Array.isArray(primary.data)) {
+          rows = primary.data as Array<Record<string, unknown>>;
+        } else {
+          const fallback = await sb
+            .from('profiles')
+            .select('*')
+            .ilike('full_name', `%${safeTerm}%`)
+            .limit(30);
+
+          if (!fallback.error && Array.isArray(fallback.data)) {
+            rows = fallback.data as Array<Record<string, unknown>>;
+          }
+        }
 
         if (cancelled) return;
 
         const mapped: SuggestedMember[] = [];
-        if (Array.isArray(data)) {
-          for (const row of data) {
-            const r = row as Record<string, unknown>;
-            const name = String(r.full_name || r.username || '').trim();
-            if (!name) continue;
-            const username: string | undefined =
-              typeof r.username === 'string' && r.username.trim()
-                ? r.username.trim()
-                : undefined;
+        const cleanCurrentName = userName.trim().toLowerCase();
+        const cleanCurrentUsername = (userProfile?.username || '')
+          .trim()
+          .replace(/^@/, '')
+          .toLowerCase();
 
-            const isSelf =
-              name.toLowerCase() === currentUser.toLowerCase() ||
-              (Boolean(username) &&
-                Boolean(userProfile?.username) &&
-                username!.toLowerCase() ===
-                  userProfile!.username!.toLowerCase());
+        for (const r of rows) {
+          const name = String(r.full_name || r.name || r.username || '').trim();
+          if (!name) continue;
 
-            if (isSelf) continue;
+          const username: string | undefined =
+            typeof r.username === 'string' && r.username.trim()
+              ? r.username.trim().replace(/^@/, '')
+              : undefined;
 
-            mapped.push({
-              name,
-              username,
-              avatar:
-                typeof r.avatar_url === 'string' ? r.avatar_url : undefined,
-              badge: String(r.goal || 'Atleta Mavitai'),
-              postsCount: 0,
-            });
-          }
+          const isSelf =
+            (Boolean(cleanCurrentName) &&
+              name.toLowerCase() === cleanCurrentName) ||
+            (Boolean(username) &&
+              Boolean(cleanCurrentUsername) &&
+              username!.toLowerCase() === cleanCurrentUsername);
+
+          if (isSelf) continue;
+
+          mapped.push({
+            name,
+            username,
+            avatar:
+              typeof r.avatar_url === 'string'
+                ? r.avatar_url
+                : typeof r.avatar === 'string'
+                  ? r.avatar
+                  : undefined,
+            badge: String(r.goal || r.category || 'Atleta Mavitai'),
+            postsCount: 0,
+          });
         }
 
         setRemoteSearchResults(mapped);
@@ -1038,7 +1068,7 @@ export default function SocialFeedCard({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [peopleSearch, currentUser, userProfile?.username]);
+  }, [peopleSearch, userName, userProfile?.username]);
 
   useEffect(() => {
     const el = composerVideoRef.current;
